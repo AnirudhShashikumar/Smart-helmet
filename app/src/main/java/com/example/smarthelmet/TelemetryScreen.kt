@@ -8,7 +8,11 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,2100 +20,461 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.ArrowForward
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Text
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.navigation.NavController
-import kotlinx.coroutines.Dispatchers
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.smarthelmet.database.RideDatabase
+import com.example.smarthelmet.database.RideEntity
+import com.example.smarthelmet.database.TelemetryPoint
+import com.example.smarthelmet.navigation.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlin.math.roundToInt
-
-import org.maplibre.android.MapLibre
-import org.maplibre.android.camera.CameraPosition
-import org.maplibre.android.camera.CameraUpdateFactory
-import org.maplibre.android.geometry.LatLng
-import org.maplibre.android.geometry.LatLngBounds
-import org.maplibre.android.location.LocationComponentActivationOptions
-import org.maplibre.android.location.modes.CameraMode
-import org.maplibre.android.location.modes.RenderMode
-import org.maplibre.android.maps.MapLibreMap
-import org.maplibre.android.maps.MapLibreMapOptions
-import org.maplibre.android.maps.MapView
-import org.maplibre.android.style.expressions.Expression
-import org.maplibre.android.style.layers.CircleLayer
-import org.maplibre.android.style.layers.LineLayer
-import org.maplibre.android.style.layers.Property
-import org.maplibre.android.style.layers.PropertyFactory
-import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
-
-import com.example.smarthelmet.database.RideDatabase
-import com.example.smarthelmet.database.RideEntity
-import com.example.smarthelmet.database.TelemetryPoint
+import java.text.DateFormat
+import java.util.Date
+import kotlin.math.roundToInt
 
 @Composable
-fun TelemetryScreen(
-    navController: NavController,
-    latitude: String,
-    longitude: String,
-    speed: String,
-    accuracy: String
-) {
+fun TelemetryScreen() {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
+    val owner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val dao = remember { RideDatabase.getDatabase(context).rideDao() }
+    var service by remember { mutableStateOf<LocationService?>(null) }
+    var search by rememberSaveable { mutableStateOf(false) }
+    var historyOpen by rememberSaveable { mutableStateOf(false) }
+    var history by remember { mutableStateOf<List<RideEntity>>(emptyList()) }
+    var historyError by remember { mutableStateOf(false) }
+    var selectedRide by remember { mutableStateOf<RideEntity?>(null) }
+    var scrubbed by remember { mutableStateOf<TelemetryPoint?>(null) }
+    var nameRide by rememberSaveable { mutableStateOf(false) }
+    var name by rememberSaveable { mutableStateOf("") }
 
-    MapLibre.getInstance(context)
+    var stopControl by remember { mutableIntStateOf(0) }
+    var camera by remember { mutableStateOf(MapCamera.FOLLOW) }
+    var cameraRequest by remember { mutableIntStateOf(0) }
+    var topInset by remember { mutableIntStateOf(0) }
+    var bottomInset by remember { mutableIntStateOf(0) }
+    fun center() { camera = MapCamera.FOLLOW; cameraRequest++ }
 
-    var mapInstance by remember { mutableStateOf<MapLibreMap?>(null) }
-    var locationService by remember { mutableStateOf<LocationService?>(null) }
-
-    /*
-     * Important:
-     *
-     * If the user presses START RIDE before the service connection has
-     * completed, we remember that request and execute it from
-     * onServiceConnected().
-     *
-     * This removes the timing-dependent:
-     *
-     *     locationService?.startTracking()
-     *
-     * behavior that could silently do nothing on another device.
-     */
-    var pendingStart by remember { mutableStateOf(false) }
-
-    var showRideHistory by remember { mutableStateOf(false) }
-    var rideList by remember { mutableStateOf<List<RideEntity>>(emptyList()) }
-
-    val coroutineScope = rememberCoroutineScope()
-
-    val db = remember {
-        RideDatabase.getDatabase(context)
-    }
-
-    var selectedRide by remember {
-        mutableStateOf<RideEntity?>(null)
-    }
-
-    /*
-     * Telemetry point currently selected by the speed graph scrubber.
-     */
-    var scrubbedPoint by remember {
-        mutableStateOf<TelemetryPoint?>(null)
-    }
-
-    LaunchedEffect(selectedRide) {
-        scrubbedPoint = null
-    }
-
-    var showNameDialog by remember {
-        mutableStateOf(false)
-    }
-
-    var pendingRideName by remember {
-        mutableStateOf("")
-    }
-
-    /*
-     * Start Ride request.
-     *
-     * We always request the service to start first.
-     *
-     * If the service is already connected, tracking can begin immediately.
-     *
-     * If it isn't connected yet, pendingStart remains true and
-     * onServiceConnected() starts tracking as soon as the binder arrives.
-     */
-    fun requestStartRide() {
-        if (pendingStart) {
-            return
+    DisposableEffect(context, owner) {
+        val intent = Intent(context, LocationService::class.java)
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(component: ComponentName?, binder: IBinder?) {
+                service = (binder as? LocationService.LocalBinder)?.getService()
+                service?.setPreviewVisible(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            }
+            override fun onServiceDisconnected(component: ComponentName?) { service = null }
         }
-
-        selectedRide = null
-        pendingStart = true
-
-        val intent =
-            Intent(context, LocationService::class.java)
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-        } catch (e: Exception) {
-            pendingStart = false
-
-            Toast.makeText(
-                context,
-                "Unable to start ride tracking",
-                Toast.LENGTH_SHORT
-            ).show()
-
-            return
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) service?.setPreviewVisible(true)
+            if (event == Lifecycle.Event.ON_STOP) service?.setPreviewVisible(false)
         }
-
-        /*
-         * The service may already be connected.
-         *
-         * In that case, don't wait for a callback that has already happened.
-         */
-        locationService?.let { service ->
-            pendingStart = false
-
-            val started =
-                service.startTracking()
-
-            if (!started) {
-                Toast.makeText(
-                    context,
-                    "Ride could not start. Check location permission.",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-    }
-
-    /*
-     * Bind to LocationService.
-     *
-     * BIND_AUTO_CREATE lets the UI observe an existing/new service instance.
-     *
-     * IMPORTANT:
-     * Binding itself does NOT start a ride.
-     *
-     * Therefore reopening the telemetry screen during an active ride does
-     * not reset or restart tracking.
-     */
-    DisposableEffect(context) {
-        val connection =
-            object : ServiceConnection {
-
-                override fun onServiceConnected(
-                    name: ComponentName?,
-                    service: IBinder?
-                ) {
-                    val binder =
-                        service as? LocationService.LocalBinder
-
-                    if (binder == null) {
-                        locationService = null
-                        pendingStart = false
-
-                        Toast.makeText(
-                            context,
-                            "Unable to connect to ride service",
-                            Toast.LENGTH_SHORT
-                        ).show()
-
-                        return
-                    }
-
-                    val connectedService =
-                        binder.getService()
-
-                    locationService = connectedService
-
-                    /*
-                     * This is the actual race-condition fix.
-                     *
-                     * START RIDE may have been pressed before the binder
-                     * became available.
-                     *
-                     * In that case the request is now fulfilled.
-                     */
-                    if (pendingStart) {
-                        pendingStart = false
-
-                        val started =
-                            connectedService.startTracking()
-
-                        if (!started) {
-                            Toast.makeText(
-                                context,
-                                "Ride could not start. Check location permission.",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                }
-
-                override fun onServiceDisconnected(
-                    name: ComponentName?
-                ) {
-                    locationService = null
-                }
-
-                override fun onBindingDied(
-                    name: ComponentName?
-                ) {
-                    locationService = null
-
-                    if (pendingStart) {
-                        pendingStart = false
-
-                        Toast.makeText(
-                            context,
-                            "Ride service connection was lost",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
-
-                override fun onNullBinding(
-                    name: ComponentName?
-                ) {
-                    locationService = null
-                    pendingStart = false
-
-                    Toast.makeText(
-                        context,
-                        "Ride service unavailable",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
-
-        val intent =
-            Intent(context, LocationService::class.java)
-
-        val successfullyBound =
-            try {
-                context.bindService(
-                    intent,
-                    connection,
-                    Context.BIND_AUTO_CREATE
-                )
-            } catch (e: Exception) {
-                Toast.makeText(
-                    context,
-                    "Unable to connect to ride service",
-                    Toast.LENGTH_SHORT
-                ).show()
-
-                false
-            }
-
+        owner.lifecycle.addObserver(observer)
+        val bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
         onDispose {
-            if (successfullyBound) {
-                try {
-                    context.unbindService(connection)
-                } catch (_: IllegalArgumentException) {
-                    /*
-                     * The connection was already removed by the system.
-                     */
-                }
-            }
+            service?.setPreviewVisible(false)
+            owner.lifecycle.removeObserver(observer)
+            if (bound) context.unbindService(connection)
         }
     }
 
-    val isTracking by
-    locationService
-        ?.isTracking
-        ?.collectAsState()
-        ?: remember {
-            mutableStateOf(false)
-        }
-
-    val rawRoutePoints by
-    locationService
-        ?.routePoints
-        ?.collectAsState()
-        ?: remember {
-            mutableStateOf(emptyList<Point>())
-        }
-
-    val matchedRoutePoints by
-    locationService
-        ?.matchedRoutePoints
-        ?.collectAsState()
-        ?: remember {
-            mutableStateOf(emptyList<Point>())
-        }
-
-    val rideDistance by
-    locationService
-        ?.rideDistance
-        ?.collectAsState()
-        ?: remember {
-            mutableStateOf(0f)
-        }
-
-    val maxSpeed by
-    locationService
-        ?.maxSpeed
-        ?.collectAsState()
-        ?: remember {
-            mutableStateOf(0f)
-        }
-
-    val rideStartTime by
-    locationService
-        ?.rideStartTime
-        ?.collectAsState()
-        ?: remember {
-            mutableStateOf(0L)
-        }
-
-    var durationText by remember {
-        mutableStateOf("00:00")
-    }
-
-    /*
-     * Ride duration timer.
-     */
-    LaunchedEffect(isTracking, rideStartTime) {
-        if (isTracking && rideStartTime > 0) {
-            while (true) {
-                val elapsed =
-                    System.currentTimeMillis() - rideStartTime
-
-                val hours =
-                    elapsed / (1000 * 60 * 60)
-
-                val minutes =
-                    (elapsed / (1000 * 60)) % 60
-
-                durationText =
-                    String.format(
-                        "%02d:%02d",
-                        hours,
-                        minutes
-                    )
-
-                delay(1000)
-            }
-        } else {
-            durationText = "00:00"
+    val state by service?.navigation?.state?.collectAsState() ?: remember { mutableStateOf<NavigationState>(NavigationState.Idle) }
+    val tracking by service?.isTracking?.collectAsState() ?: remember { mutableStateOf(false) }
+    val location by service?.phoneLocation?.collectAsState() ?: remember { mutableStateOf<android.location.Location?>(null) }
+    val fix = location?.toNavigationFix()
+    val raw by service?.routePoints?.collectAsState() ?: remember { mutableStateOf(emptyList()) }
+    val matched by service?.matchedRoutePoints?.collectAsState() ?: remember { mutableStateOf(emptyList()) }
+    val distance by service?.rideDistance?.collectAsState() ?: remember { mutableFloatStateOf(0f) }
+    val speed by service?.maxSpeed?.collectAsState() ?: remember { mutableFloatStateOf(0f) }
+    val rideStart by service?.rideStartTime?.collectAsState() ?: remember { mutableLongStateOf(0L) }
+    val muted by service?.voice?.muted?.collectAsState() ?: remember { mutableStateOf(false) }
+    val voiceUnavailable by service?.voice?.unavailable?.collectAsState() ?: remember { mutableStateOf(false) }
+    val saveStatus by service?.rideSave?.collectAsState() ?: remember { mutableStateOf(LocationService.RideSave.READY) }
+    val saving = saveStatus == LocationService.RideSave.SAVING
+    LaunchedEffect(saveStatus) {
+        if (saveStatus == LocationService.RideSave.SAVED) {
+            nameRide = false
+            name = ""
         }
     }
-
-    /*
-     * Update displayed route whenever live or historical route data changes.
-     */
-    LaunchedEffect(
-        rawRoutePoints,
-        matchedRoutePoints,
-        mapInstance,
-        selectedRide,
-        isTracking
-    ) {
-        mapInstance?.getStyle { style ->
-
-            val flatSource =
-                style.getSourceAs<GeoJsonSource>(
-                    "route-source"
-                )
-
-            val gradientSource =
-                style.getSourceAs<GeoJsonSource>(
-                    "speed-route-source"
-                )
-
-            val locatedTelemetry =
-                selectedRide
-                    ?.speedHistory
-                    ?.filter { it.hasLocation }
-                    ?: emptyList()
-
-            if (
-                selectedRide != null &&
-                locatedTelemetry.size > 1
-            ) {
-                /*
-                 * Historical ride has location-tagged speed telemetry.
-                 */
-                gradientSource?.setGeoJson(
-                    speedGradientFeatureCollection(
-                        locatedTelemetry
-                    )
-                )
-
-                flatSource?.setGeoJson(
-                    Feature.fromGeometry(
-                        LineString.fromLngLats(
-                            emptyList<Point>()
-                        )
-                    )
-                )
-            } else {
-                gradientSource?.setGeoJson(
-                    FeatureCollection.fromFeatures(
-                        emptyList()
-                    )
-                )
-
-                val pointsToDisplay =
-                    when {
-                        selectedRide != null -> {
-                            if (
-                                selectedRide!!
-                                    .matchedRoutePoints
-                                    .size > 1
-                            ) {
-                                selectedRide!!
-                                    .matchedRoutePoints
-                            } else {
-                                selectedRide!!
-                                    .rawRoutePoints
-                            }
-                        }
-
-                        !isTracking -> {
-                            emptyList()
-                        }
-
-                        matchedRoutePoints.size > 1 -> {
-                            matchedRoutePoints
-                        }
-
-                        rawRoutePoints.size > 1 -> {
-                            rawRoutePoints
-                        }
-
-                        else -> {
-                            emptyList()
-                        }
-                    }
-
-                if (pointsToDisplay.size > 1) {
-                    flatSource?.setGeoJson(
-                        Feature.fromGeometry(
-                            LineString.fromLngLats(
-                                pointsToDisplay
-                            )
-                        )
-                    )
-                } else {
-                    flatSource?.setGeoJson(
-                        Feature.fromGeometry(
-                            LineString.fromLngLats(
-                                emptyList<Point>()
-                            )
-                        )
-                    )
-                }
-            }
+    val destination = state.destination()
+    val active = state as? NavigationState.Active
+    var elapsedMinutes by remember { mutableLongStateOf(0L) }
+    val time = "%02d:%02d".format(elapsedMinutes / 60, elapsedMinutes % 60)
+    LaunchedEffect(rideStart, tracking) {
+        while (tracking && rideStart > 0) {
+            elapsedMinutes = ((System.currentTimeMillis() - rideStart) / 60_000L).coerceAtLeast(0)
+            delay(1_000)
         }
+        elapsedMinutes = 0
     }
 
-    /*
-     * Move the map marker when the graph scrubber changes.
-     */
-    LaunchedEffect(
-        scrubbedPoint,
-        mapInstance
-    ) {
-        mapInstance?.getStyle { style ->
+    fun hasLocation() = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        .any { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
 
-            val markerSource =
-                style.getSourceAs<GeoJsonSource>(
-                    "scrub-marker-source"
-                )
-
-            val point = scrubbedPoint
-
-            if (
-                point != null &&
-                point.hasLocation
-            ) {
-                markerSource?.setGeoJson(
-                    Feature.fromGeometry(
-                        Point.fromLngLat(
-                            point.lng!!,
-                            point.lat!!
-                        )
-                    )
-                )
-            } else {
-                markerSource?.setGeoJson(
-                    FeatureCollection.fromFeatures(
-                        emptyList()
-                    )
-                )
-            }
-        }
+    fun message(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+    var permitted by remember { mutableStateOf(hasLocation()) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        permitted = hasLocation()
+        service?.setPreviewVisible(true)
+        if (!permitted) message("Allow location to preview routes and track rides.")
     }
+    fun requestLocation() = permission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    var notificationAsked by rememberSaveable { mutableStateOf(false) }
 
-    /*
-     * Fit the map to the selected historical ride.
-     */
-    LaunchedEffect(
-        selectedRide,
-        mapInstance
-    ) {
-        selectedRide?.let { ride ->
-
-            mapInstance?.let { map ->
-
-                val pointsToUse =
-                    if (ride.matchedRoutePoints.isNotEmpty()) {
-                        ride.matchedRoutePoints
-                    } else {
-                        ride.rawRoutePoints
-                    }
-
-                if (pointsToUse.size >= 2) {
-                    val bounds =
-                        computeBoundingBox(
-                            pointsToUse
-                        )
-
-                    if (bounds != null) {
-                        map.animateCamera(
-                            CameraUpdateFactory
-                                .newLatLngBounds(
-                                    bounds,
-                                    100
-                                )
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    val currentLat =
-        latitude.toDoubleOrNull()
-            ?: 12.9716
-
-    val currentLon =
-        longitude.toDoubleOrNull()
-            ?: 77.5946
-
-    val mapOptions =
-        MapLibreMapOptions
-            .createFromAttributes(context)
-            .apply {
-                camera(
-                    CameraPosition.Builder()
-                        .target(
-                            LatLng(
-                                currentLat,
-                                currentLon
-                            )
-                        )
-                        .zoom(16.5)
-                        .tilt(0.0)
-                        .build()
-                )
-            }
-
-    val mapView =
-        remember {
-            MapView(
-                context,
-                mapOptions
-            )
-        }
-
-    /*
-     * Forward Compose lifecycle events to MapLibre MapView.
-     */
-    DisposableEffect(lifecycleOwner) {
-
-        val observer =
-            LifecycleEventObserver { _, event ->
-
-                when (event) {
-                    Lifecycle.Event.ON_CREATE ->
-                        mapView.onCreate(null)
-
-                    Lifecycle.Event.ON_START ->
-                        mapView.onStart()
-
-                    Lifecycle.Event.ON_RESUME ->
-                        mapView.onResume()
-
-                    Lifecycle.Event.ON_PAUSE ->
-                        mapView.onPause()
-
-                    Lifecycle.Event.ON_STOP ->
-                        mapView.onStop()
-
-                    Lifecycle.Event.ON_DESTROY ->
-                        mapView.onDestroy()
-
-                    else -> Unit
-                }
-            }
-
-        lifecycleOwner.lifecycle.addObserver(
-            observer
-        )
-
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(
-                observer
-            )
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Color(0xFF090909)
-            )
-    ) {
-
-        /*
-         * Full-screen map layer.
-         */
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
+    fun startRide() {
+        if (!hasLocation()) { requestLocation(); return }
+        val locationService = service ?: return
+        val problem = locationService.navigation.startProblem(locationService.currentFix())
+        if (problem != null) { message(problem); return }
+        if (!locationService.startTracking()) { message("Could not start ride tracking."); return }
+        center()
+        if (Build.VERSION.SDK_INT >= 33 && destination != null && !notificationAsked &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-
-            AndroidView(
-                factory = {
-
-                    mapView.apply {
-
-                        getMapAsync { map ->
-
-                            mapInstance = map
-
-                            /*
-                             * Move MapLibre's native compass slightly downward
-                             * so it lines up better with the hamburger button.
-                             *
-                             * Parameters:
-                             * left, top, right, bottom
-                             */
-                            val density =
-                                context.resources.displayMetrics.density
-
-                            map.uiSettings.setCompassMargins(
-                                0,
-                                (32f * density).toInt(),
-                                (16f * density).toInt(),
-                                0
-                            )
-
-                            map.setStyle(
-                                "https://tiles.openfreemap.org/styles/liberty"
-                            ) { style ->
-
-                                /*
-                                 * Live route source.
-                                 */
-                                style.addSource(
-                                    GeoJsonSource(
-                                        "route-source"
-                                    )
-                                )
-
-                                style.addLayer(
-                                    LineLayer(
-                                        "route-layer",
-                                        "route-source"
-                                    ).withProperties(
-                                        PropertyFactory.lineColor(
-                                            android.graphics.Color.parseColor(
-                                                "#7ED4E0"
-                                            )
-                                        ),
-                                        PropertyFactory.lineWidth(
-                                            6f
-                                        ),
-                                        PropertyFactory.lineCap(
-                                            Property.LINE_CAP_ROUND
-                                        ),
-                                        PropertyFactory.lineJoin(
-                                            Property.LINE_JOIN_ROUND
-                                        )
-                                    )
-                                )
-
-                                /*
-                                 * Historical speed-colored route.
-                                 */
-                                style.addSource(
-                                    GeoJsonSource(
-                                        "speed-route-source"
-                                    )
-                                )
-
-                                style.addLayer(
-                                    LineLayer(
-                                        "speed-route-layer",
-                                        "speed-route-source"
-                                    ).withProperties(
-                                        PropertyFactory.lineWidth(
-                                            6f
-                                        ),
-                                        PropertyFactory.lineCap(
-                                            Property.LINE_CAP_ROUND
-                                        ),
-                                        PropertyFactory.lineJoin(
-                                            Property.LINE_JOIN_ROUND
-                                        ),
-                                        PropertyFactory.lineColor(
-                                            Expression.interpolate(
-                                                Expression.linear(),
-                                                Expression.get("speed"),
-
-                                                Expression.stop(
-                                                    0f,
-                                                    Expression.color(
-                                                        android.graphics.Color.parseColor(
-                                                            "#3AA0FF"
-                                                        )
-                                                    )
-                                                ),
-
-                                                Expression.stop(
-                                                    30f,
-                                                    Expression.color(
-                                                        android.graphics.Color.parseColor(
-                                                            "#7ED4E0"
-                                                        )
-                                                    )
-                                                ),
-
-                                                Expression.stop(
-                                                    60f,
-                                                    Expression.color(
-                                                        android.graphics.Color.parseColor(
-                                                            "#FFC53D"
-                                                        )
-                                                    )
-                                                ),
-
-                                                Expression.stop(
-                                                    90f,
-                                                    Expression.color(
-                                                        android.graphics.Color.parseColor(
-                                                            "#FF4D4D"
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-
-                                /*
-                                 * Scrub marker for historical rides.
-                                 */
-                                style.addSource(
-                                    GeoJsonSource(
-                                        "scrub-marker-source"
-                                    )
-                                )
-
-                                style.addLayer(
-                                    CircleLayer(
-                                        "scrub-marker-layer",
-                                        "scrub-marker-source"
-                                    ).withProperties(
-                                        PropertyFactory.circleRadius(
-                                            8f
-                                        ),
-                                        PropertyFactory.circleColor(
-                                            android.graphics.Color.WHITE
-                                        ),
-                                        PropertyFactory.circleStrokeWidth(
-                                            3f
-                                        ),
-                                        PropertyFactory.circleStrokeColor(
-                                            android.graphics.Color.parseColor(
-                                                "#7ED4E0"
-                                            )
-                                        )
-                                    )
-                                )
-
-                                /*
-                                 * MapLibre location component.
-                                 */
-                                val locationComponent =
-                                    map.locationComponent
-
-                                if (
-                                    ActivityCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.ACCESS_FINE_LOCATION
-                                    ) ==
-                                    PackageManager.PERMISSION_GRANTED
-                                ) {
-
-                                    locationComponent
-                                        .activateLocationComponent(
-                                            LocationComponentActivationOptions
-                                                .builder(
-                                                    context,
-                                                    style
-                                                )
-                                                .build()
-                                        )
-
-                                    locationComponent
-                                        .isLocationComponentEnabled =
-                                        true
-
-                                    locationComponent.cameraMode =
-                                        CameraMode.TRACKING_COMPASS
-
-                                    locationComponent.renderMode =
-                                        RenderMode.COMPASS
-
-                                    locationComponent
-                                        .zoomWhileTracking(
-                                            16.5
-                                        )
-                                }
-                            }
-                        }
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
-
-            /*
-             * -------------------------------------------------------------
-             * TOP-LEFT: Ride history / back button
-             * -------------------------------------------------------------
-             */
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(
-                        top = 32.dp,
-                        start = 16.dp
-                    )
-                    .size(48.dp)
-                    .background(
-                        Color(0xFF1E1E1E).copy(
-                            alpha = 0.9f
-                        ),
-                        RoundedCornerShape(50)
-                    )
-                    .border(
-                        1.dp,
-                        Color.White.copy(
-                            alpha = 0.15f
-                        ),
-                        RoundedCornerShape(50)
-                    )
-                    .clickable {
-
-                        if (selectedRide != null) {
-
-                            selectedRide = null
-
-                        } else {
-
-                            showRideHistory = true
-
-                            coroutineScope.launch(
-                                Dispatchers.IO
-                            ) {
-
-                                val rides =
-                                    db.rideDao()
-                                        .getAllRides()
-
-                                withContext(
-                                    Dispatchers.Main
-                                ) {
-                                    rideList = rides
-                                }
-                            }
-                        }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-
-                Icon(
-                    imageVector =
-                        if (selectedRide != null) {
-                            Icons.Default.ArrowBack
-                        } else {
-                            Icons.Default.Menu
-                        },
-
-                    contentDescription =
-                        if (selectedRide != null) {
-                            "Back to Tracking"
-                        } else {
-                            "Ride History Menu"
-                        },
-
-                    tint = Color.White,
-
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-
-            /*
-             * -------------------------------------------------------------
-             * RIGHT SIDE: Re-center location button
-             *
-             * This is intentionally vertically centered relative to the
-             * screen, then moved slightly downward.
-             *
-             * It is NOT tied to the compass position.
-             * -------------------------------------------------------------
-             */
-            if (selectedRide == null) {
-
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(
-                            end = 16.dp
-                        )
-                        .offset(
-                            y = 56.dp
-                        )
-                        .size(48.dp)
-                        .background(
-                            Color(0xFF1E1E1E).copy(
-                                alpha = 0.9f
-                            ),
-                            RoundedCornerShape(50)
-                        )
-                        .border(
-                            1.dp,
-                            Color.White.copy(
-                                alpha = 0.15f
-                            ),
-                            RoundedCornerShape(50)
-                        )
-                        .clickable {
-
-                            mapInstance
-                                ?.locationComponent
-                                ?.let { locationComponent ->
-
-                                    if (
-                                        locationComponent
-                                            .isLocationComponentActivated
-                                    ) {
-
-                                        locationComponent.cameraMode =
-                                            CameraMode.TRACKING_COMPASS
-
-                                        locationComponent
-                                            .zoomWhileTracking(
-                                                16.5
-                                            )
-                                    }
-                                }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-
-                    Icon(
-                        imageVector =
-                            Icons.Default.LocationOn,
-
-                        contentDescription =
-                            "Re-center Map",
-
-                        tint =
-                            Color(0xFF7ED4E0),
-
-                        modifier =
-                            Modifier.size(24.dp)
-                    )
-                }
-            }
+            notificationAsked = true
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
 
-        /*
-         * -------------------------------------------------------------
-         * HISTORICAL RIDE PANEL
-         * -------------------------------------------------------------
-         */
-        if (selectedRide != null) {
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(
-                        color =
-                            Color(0xFF090909).copy(
-                                alpha = 0.80f
-                            ),
-                        shape =
-                            RoundedCornerShape(
-                                topStart = 24.dp,
-                                topEnd = 24.dp
-                            )
-                    )
-                    .padding(
-                        top = 12.dp,
-                        bottom = 90.dp,
-                        start = 16.dp,
-                        end = 16.dp
-                    ),
-                horizontalAlignment =
-                    Alignment.CenterHorizontally
-            ) {
-
-                Text(
-                    text = selectedRide!!.name,
-                    color = Color.White,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
-                )
-
-                Spacer(
-                    modifier = Modifier.height(8.dp)
-                )
-
-                SpeedTimeGraph(
-                    data =
-                        selectedRide!!.speedHistory,
-
-                    startTimeMs =
-                        selectedRide!!.startTime,
-
-                    modifier =
-                        Modifier.fillMaxWidth(),
-
-                    onScrub = {
-                        scrubbedPoint = it
-                    }
-                )
-            }
-
+    fun stopRide() {
+        if (distance >= 0.1f) {
+            nameRide = true
         } else {
+            service?.stopTracking()
+            message("Ride discarded: Less than 100 m")
+        }
+    }
 
-            /*
-             * -------------------------------------------------------------
-             * LIVE RIDE CONTROL PANEL
-             * -------------------------------------------------------------
-             */
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(
-                        color =
-                            Color(0xFF090909).copy(
-                                alpha = 0.95f
-                            ),
-                        shape =
-                            RoundedCornerShape(
-                                topStart = 24.dp,
-                                topEnd = 24.dp
-                            )
-                    )
-                    .padding(
-                        start = 24.dp,
-                        end = 24.dp,
-                        top = 24.dp,
-                        bottom = 110.dp
-                    ),
-                horizontalAlignment =
-                    Alignment.CenterHorizontally,
+    fun refreshHistory() {
+        historyOpen = true
+        historyError = false
+        scope.launch {
+            try { history = dao.getAllRides() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { historyError = true }
+        }
+    }
 
-                verticalArrangement =
-                    Arrangement.SpaceEvenly
-            ) {
+    LaunchedEffect(state::class) {
+        when (state) {
+            is NavigationState.Preview, is NavigationState.WaitingForFix, is NavigationState.Planning -> camera = MapCamera.OVERVIEW
+            is NavigationState.Active -> { search = false; center() }
+            else -> Unit
+        }
+    }
+    val editingAllowed = !tracking && (
+        fix?.takeIf { it.usable(SystemClock.elapsedRealtime()) }?.speed ?: 0f
+    ) < 3f
+    LaunchedEffect(editingAllowed) { if (!editingAllowed) search = false }
 
-                Row(
-                    modifier =
-                        Modifier.fillMaxWidth(),
+    fun select(place: Destination) {
+        if (!editingAllowed) return
+        search = false
+        camera = MapCamera.OVERVIEW
+        service?.let { it.navigation.plan(place, it.currentFix()) }
+    }
 
-                    horizontalArrangement =
-                        Arrangement.SpaceEvenly,
-
-                    verticalAlignment =
-                        Alignment.CenterVertically
+    Box(Modifier.fillMaxSize().background(NavSurface)) {
+        NavigationMap(location, state, raw, matched, selectedRide,
+            scrubbed?.let { p -> p.lat?.let { lat -> p.lng?.let { Coordinate.create(lat, it) } } },
+            camera, cameraRequest, bottomInset, topInset, { camera = MapCamera.EXPLORE }) { pin ->
+            if (selectedRide == null && editingAllowed) select(Destination("Dropped pin", coordinateLabel(pin), pin))
+        }
+        Column(
+            Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().displayCutoutPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp).onSizeChanged { topInset = it.height },
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                NavIcon(
+                    if (selectedRide == null) Icons.Default.Menu else Icons.AutoMirrored.Filled.ArrowBack,
+                    if (selectedRide == null) "Ride history" else "Back to Live Data"
                 ) {
-
-                    MetricItem(
-                        title = "DISTANCE",
-
-                        value =
-                            String.format(
-                                "%.2f",
-                                rideDistance
-                            ),
-
-                        label = "km",
-
-                        modifier =
-                            Modifier.weight(1f)
-                    )
-
-                    MetricItem(
-                        title = "DURATION",
-
-                        value =
-                            durationText,
-
-                        label = "hr:min",
-
-                        modifier =
-                            Modifier.weight(1f)
-                    )
-
-                    MetricItem(
-                        title = "TOP SPEED",
-
-                        value =
-                            String.format(
-                                "%.1f",
-                                maxSpeed
-                            ),
-
-                        label = "km/h",
-
-                        modifier =
-                            Modifier.weight(1f)
-                    )
+                    if (selectedRide == null) refreshHistory()
+                    else { selectedRide = null; scrubbed = null; center() }
                 }
+                if (selectedRide == null && !tracking) {
+                    DestinationPill(destination, editingAllowed && service != null, { search = true }, Modifier.weight(1f))
+                } else if (active != null && selectedRide == null) {
+                    NavIcon(if (muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                        if (muted) "Unmute directions" else "Mute directions") { service?.voice?.toggleMute() }
+                    NavIcon(Icons.Default.Map, "Route overview") { camera = MapCamera.OVERVIEW; cameraRequest++ }
+                    NavIcon(Icons.Default.Close, "End navigation") { service?.navigation?.end(); center() }
+                }
+            }
+            AnimatedVisibility(active != null && selectedRide == null) {
+                active?.let { ManeuverCard(it, muted, voiceUnavailable) }
+            }
+            if (!permitted && selectedRide == null) {
+                Surface(shape = RoundedCornerShape(20.dp), color = NavSurface) {
+                    TextButton(onClick = ::requestLocation) { Text("Enable phone location", color = NavAccent) }
+                }
+            }
+        }
 
-                Spacer(
-                    modifier = Modifier.height(24.dp)
-                )
+        if (selectedRide == null) {
+            Box(Modifier.align(Alignment.CenterEnd).padding(end = 16.dp)) {
+                NavIcon(Icons.Default.MyLocation, "Follow phone location", highlighted = camera == MapCamera.FOLLOW) {
+                    if (hasLocation()) center() else requestLocation()
+                }
+            }
+        }
 
-                if (isTracking) {
-
-                    SlideToStopButton(
-                        onStop = {
-
-                            selectedRide = null
-
-                            if (rideDistance >= 0.1f) {
-
-                                showNameDialog = true
-
-                            } else {
-
-                                locationService?.stopTracking()
-
-                                Toast.makeText(
-                                    context,
-                                    "Ride discarded: Less than 100m",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    )
-
+        val density = LocalDensity.current
+        val navBar = WindowInsets.navigationBars.getBottom(density)
+        val chrome = with(density) { 76.dp.roundToPx() } + navBar
+        Surface(
+            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { bottomInset = it.height },
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp), color = NavSurface
+        ) {
+            Column(
+                Modifier.padding(horizontal = 16.dp).padding(top = 16.dp, bottom = with(density) { chrome.toDp() }),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                val previousRide = selectedRide
+                if (previousRide != null) {
+                    Text(previousRide.name, color = Color.White, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 19.sp)
+                    SpeedTimeGraph(previousRide.speedHistory, previousRide.startTime, Modifier.fillMaxWidth()) { scrubbed = it }
                 } else {
-
-                    Button(
-                        onClick = {
-                            requestStartRide()
-                        },
-
-                        enabled =
-                            !pendingStart,
-
-                        shape =
-                            RoundedCornerShape(50),
-
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor =
-                                    Color.White
-                            ),
-
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .height(64.dp)
-                    ) {
-
-                        Text(
-                            text =
-                                if (pendingStart) {
-                                    "STARTING..."
-                                } else {
-                                    "START RIDE"
-                                },
-
-                            color =
-                                Color.Black,
-
-                            fontWeight =
-                                FontWeight.Bold,
-
-                            fontSize =
-                                16.sp,
-
-                            letterSpacing =
-                                1.sp
-                        )
-                    }
-                }
-            }
-        }
-
-        /*
-         * -------------------------------------------------------------
-         * SAVE RIDE DIALOG
-         * -------------------------------------------------------------
-         */
-        if (showNameDialog) {
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Color.Black.copy(
-                            alpha = 0.8f
-                        )
-                    )
-                    .clickable(
-                        enabled = false
-                    ) {},
-
-                contentAlignment =
-                    Alignment.Center
-            ) {
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth(0.85f)
-                        .background(
-                            Color(0xFF1E1E1E),
-                            RoundedCornerShape(16.dp)
-                        )
-                        .padding(24.dp),
-
-                    horizontalAlignment =
-                        Alignment.CenterHorizontally
-                ) {
-
-                    Text(
-                        text = "Name Your Ride",
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Spacer(
-                        modifier = Modifier.height(16.dp)
-                    )
-
-                    OutlinedTextField(
-                        value = pendingRideName,
-
-                        onValueChange = {
-                            pendingRideName = it
-                        },
-
-                        placeholder = {
-                            Text(
-                                text = "e.g. Morning Commute",
-                                color = Color.Gray
-                            )
-                        },
-
-                        colors =
-                            OutlinedTextFieldDefaults.colors(
-                                focusedTextColor =
-                                    Color.White,
-
-                                unfocusedTextColor =
-                                    Color.White,
-
-                                focusedBorderColor =
-                                    Color(0xFF7ED4E0),
-
-                                unfocusedBorderColor =
-                                    Color.DarkGray
-                            ),
-
-                        singleLine = true,
-
-                        modifier =
-                            Modifier.fillMaxWidth()
-                    )
-
-                    Spacer(
-                        modifier = Modifier.height(24.dp)
-                    )
-
-                    Button(
-                        onClick = {
-
-                            val finalName =
-                                if (
-                                    pendingRideName
-                                        .isNotBlank()
-                                ) {
-                                    pendingRideName
-                                } else {
-                                    "Unnamed Ride"
-                                }
-
-                            locationService?.stopTracking()
-
-                            showNameDialog = false
-
-                            pendingRideName = ""
-                        },
-
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .height(50.dp),
-
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor =
-                                    Color(0xFF7ED4E0)
-                            ),
-
-                        shape =
-                            RoundedCornerShape(
-                                12.dp
-                            )
-                    ) {
-
-                        Text(
-                            text = "Save Ride",
-                            color = Color.Black,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp
-                        )
-                    }
-                }
-            }
-        }
-
-        /*
-         * -------------------------------------------------------------
-         * RIDE HISTORY OVERLAY
-         * -------------------------------------------------------------
-         */
-        if (showRideHistory) {
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Color.Black.copy(
-                            alpha = 0.85f
-                        )
-                    )
-                    .clickable {
-                        showRideHistory = false
-                    }
-            ) {
-
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(
-                            horizontal = 24.dp
-                        )
-                        .fillMaxWidth()
-                        .clickable(
-                            enabled = false
-                        ) {}
-                ) {
-
-                    Text(
-                        text = "Ride History",
-                        color = Color.White,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-
-                        modifier =
-                            Modifier
-                                .padding(
-                                    bottom = 16.dp
-                                )
-                                .align(
-                                    Alignment.CenterHorizontally
-                                )
-                    )
-
-                    if (rideList.isEmpty()) {
-
-                        Text(
-                            text = "No rides saved.",
-                            color = Color.Gray,
-                            fontSize = 16.sp,
-
-                            modifier =
-                                Modifier.align(
-                                    Alignment.CenterHorizontally
-                                )
-                        )
-
-                    } else {
-
-                        LazyColumn(
-                            modifier =
-                                Modifier.fillMaxHeight(
-                                    0.6f
-                                ),
-
-                            verticalArrangement =
-                                Arrangement.spacedBy(
-                                    12.dp
-                                )
-                        ) {
-
-                            items(
-                                rideList
-                            ) { ride ->
-
-                                Row(
-                                    modifier =
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .background(
-                                                Color(0xFF1E1E1E),
-                                                RoundedCornerShape(
-                                                    12.dp
-                                                )
-                                            )
-                                            .border(
-                                                1.dp,
-                                                Color.White.copy(
-                                                    alpha = 0.1f
-                                                ),
-                                                RoundedCornerShape(
-                                                    12.dp
-                                                )
-                                            )
-                                            .padding(
-                                                16.dp
-                                            )
-                                            .clickable {
-
-                                                selectedRide =
-                                                    ride
-
-                                                showRideHistory =
-                                                    false
-                                            },
-
-                                    verticalAlignment =
-                                        Alignment.CenterVertically
-                                ) {
-
-                                    Column(
-                                        modifier =
-                                            Modifier.weight(
-                                                1f
-                                            )
-                                    ) {
-
-                                        Text(
-                                            text =
-                                                ride.name,
-
-                                            color =
-                                                Color.White,
-
-                                            fontSize =
-                                                18.sp,
-
-                                            fontWeight =
-                                                FontWeight.SemiBold
-                                        )
-
-                                        Text(
-                                            text =
-                                                "${String.format(
-                                                    "%.2f",
-                                                    ride.distanceKm
-                                                )} km • " +
-                                                        "${String.format(
-                                                            "%.1f",
-                                                            ride.maxSpeedKmh
-                                                        )} km/h max",
-
-                                            color =
-                                                Color.Gray,
-
-                                            fontSize =
-                                                14.sp
-                                        )
-                                    }
-
-                                    Icon(
-                                        imageVector =
-                                            Icons.Default.Delete,
-
-                                        contentDescription =
-                                            "Delete Ride",
-
-                                        tint =
-                                            Color(0xFFE53935),
-
-                                        modifier =
-                                            Modifier
-                                                .size(28.dp)
-                                                .clickable {
-
-                                                    coroutineScope.launch(
-                                                        Dispatchers.IO
-                                                    ) {
-
-                                                        db.rideDao()
-                                                            .deleteRideById(
-                                                                ride.id
-                                                            )
-
-                                                        val updatedList =
-                                                            db.rideDao()
-                                                                .getAllRides()
-
-                                                        withContext(
-                                                            Dispatchers.Main
-                                                        ) {
-                                                            rideList =
-                                                                updatedList
-                                                        }
-                                                    }
-                                                }
-                                    )
-                                }
+                    when (val item = state) {
+                        is NavigationState.Preview -> RoutePreview(item.plan, { service?.navigation?.choose(it) },
+                            { service?.navigation?.end(); center() })
+                        is NavigationState.WaitingForFix -> PlanStatus(item.destination, "Waiting for accurate phone GPS",
+                            clear = { service?.navigation?.end(); center() })
+                        is NavigationState.Planning -> PlanStatus(item.destination, "Calculating road route…",
+                            clear = { service?.navigation?.end(); center() }, loading = true)
+                        is NavigationState.PlanError -> PlanStatus(item.destination, item.message,
+                            clear = { service?.navigation?.end(); center() }, retry = {
+                                service?.let { it.navigation.plan(item.destination, it.currentFix()) }
+                            })
+                        is NavigationState.Active -> if (item.status == NavigationState.Status.GUIDING) {
+                            item.progress?.let { NavigationSummary(it) }
+                        }
+                        is NavigationState.Arrived -> {
+                            Text("Arrived", color = NavAccent, fontSize = 21.sp, fontWeight = FontWeight.Bold,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                            Text(item.plan.destination.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = ::stopRide) { Text("End ride") }
+                                TextButton(onClick = { service?.navigation?.end(); center() }) { Text("Continue ride") }
                             }
+                        }
+                        NavigationState.Idle -> Unit
+                    }
+                    if (state !is NavigationState.Preview || tracking) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            RideNumber("Distance ridden", "%.2f".format(distance), "km")
+                            RideNumber("Ride time", time, "hr:min")
+                            RideNumber("Top speed", "%.1f".format(speed), "km/h")
+                        }
+                    }
+                    if (tracking && state !is NavigationState.Arrived) {
+                        key(stopControl) { SlideToStopButton(onStop = ::stopRide) }
+                    } else if (!tracking) {
+                        Button(onClick = ::startRide,
+                            enabled = service != null && (state == NavigationState.Idle || state is NavigationState.Preview),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = NavSurface),
+                            modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                            Text("START RIDE", fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
                         }
                     }
                 }
             }
         }
+    }
 
+    if (search) DestinationSearch(fix, { search = false }, ::select)
 
-        /*
-         * Historical ride panel.
-         */
-        if (selectedRide != null) {
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(
-                        color =
-                            Color(0xFF090909).copy(
-                                alpha = 0.80f
-                            ),
-                        shape =
-                            RoundedCornerShape(
-                                topStart = 24.dp,
-                                topEnd = 24.dp
-                            )
-                    )
-                    .padding(
-                        top = 12.dp,
-                        bottom = 90.dp,
-                        start = 16.dp,
-                        end = 16.dp
-                    ),
-                horizontalAlignment =
-                    Alignment.CenterHorizontally
-            ) {
-
-                Text(
-                    text = selectedRide!!.name,
-                    color = Color.White,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
-                )
-
-                Spacer(
-                    modifier = Modifier.height(8.dp)
-                )
-
-                SpeedTimeGraph(
-                    data =
-                        selectedRide!!.speedHistory,
-                    startTimeMs =
-                        selectedRide!!.startTime,
-                    modifier =
-                        Modifier.fillMaxWidth(),
-                    onScrub = {
-                        scrubbedPoint = it
-                    }
-                )
-            }
-
-        } else {
-
-            /*
-             * Live ride controls.
-             *
-             * Do not impose a height constraint on this island. The original
-             * design intentionally occupies a stable amount of space at the
-             * bottom of the map. Only the metric contents adapt to narrower
-             * displays.
-             */
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(
-                        color =
-                            Color(0xFF090909).copy(
-                                alpha = 0.95f
-                            ),
-                        shape =
-                            RoundedCornerShape(
-                                topStart = 24.dp,
-                                topEnd = 24.dp
-                            )
-                    )
-                    .padding(
-                        start = 24.dp,
-                        end = 24.dp,
-                        top = 24.dp,
-                        bottom = 110.dp
-                    ),
-                horizontalAlignment =
-                    Alignment.CenterHorizontally,
-                verticalArrangement =
-                    Arrangement.SpaceEvenly
-            ) {
-
-                BoxWithConstraints(
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    val compactMetrics = maxWidth < 360.dp
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        MetricItem(
-                            modifier = Modifier.weight(1f),
-                            title = "DISTANCE",
-                            value = String.format("%.2f", rideDistance),
-                            label = "km",
-                            compact = compactMetrics
-                        )
-
-                        MetricItem(
-                            modifier = Modifier.weight(1f),
-                            title = "DURATION",
-                            value = durationText,
-                            label = "hr:min",
-                            compact = compactMetrics
-                        )
-
-                        MetricItem(
-                            modifier = Modifier.weight(1f),
-                            title = "TOP SPEED",
-                            value = String.format("%.1f", maxSpeed),
-                            label = "km/h",
-                            compact = compactMetrics
-                        )
-                    }
+    if (nameRide) {
+        AlertDialog(onDismissRequest = { if (!saving) { nameRide = false; stopControl++ } },
+            title = { Text("Name your ride") },
+            text = {
+                Column {
+                    OutlinedTextField(name, { name = it.take(80) }, label = { Text("Ride name") },
+                        placeholder = { Text("Morning commute") }, singleLine = true, enabled = !saving)
+                    if (saveStatus == LocationService.RideSave.FAILED) Text("Could not save the ride. Try again.", color = NavWarning)
                 }
+            },
+            confirmButton = {
+                TextButton(enabled = !saving, onClick = {
+                    service?.saveRide(name.trim().ifBlank { "Unnamed Ride" })
+                }) { Text(if (saving) "Saving…" else "Save ride") }
+            },
+            dismissButton = {
+                TextButton(enabled = !saving, onClick = { nameRide = false; stopControl++ }) { Text("Back") }
+            })
+    }
 
-                Spacer(
-                    modifier = Modifier.height(24.dp)
-                )
-
-                if (isTracking) {
-
-                    SlideToStopButton(
-                        onStop = {
-
-                            selectedRide = null
-
-                            if (rideDistance >= 0.1f) {
-                                showNameDialog = true
-                            } else {
-
-                                locationService?.stopTracking()
-
-                                Toast.makeText(
-                                    context,
-                                    "Ride discarded: Less than 100m",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+    if (historyOpen) {
+        AlertDialog(onDismissRequest = { historyOpen = false }, title = { Text("Ride history") },
+            text = {
+                if (historyError) Text("Ride history is unavailable.")
+                else if (history.isEmpty()) Text("No rides saved.")
+                else LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                    items(history, key = { it.id }) { ride ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f).clickable {
+                                selectedRide = ride; scrubbed = null; historyOpen = false
+                            }.padding(vertical = 12.dp)) {
+                                Text(ride.name, fontWeight = FontWeight.SemiBold)
+                                Text("${DateFormat.getDateInstance().format(Date(ride.startTime))} · %.2f km".format(ride.distanceKm),
+                                    color = NavMuted, fontSize = 13.sp)
                             }
+                            IconButton(onClick = {
+                                scope.launch {
+                                    try { dao.deleteRideById(ride.id); history = dao.getAllRides() }
+                                    catch (cancelled: CancellationException) { throw cancelled }
+                                    catch (_: Exception) { historyError = true }
+                                }
+                            }) { Icon(Icons.Default.Delete, "Delete ${ride.name}") }
                         }
-                    )
-
-                } else {
-
-                    Button(
-                        onClick = {
-                            requestStartRide()
-                        },
-                        enabled = !pendingStart,
-                        shape =
-                            RoundedCornerShape(50),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor =
-                                    Color.White
-                            ),
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .height(64.dp)
-                    ) {
-
-                        Text(
-                            text =
-                                if (pendingStart) {
-                                    "STARTING..."
-                                } else {
-                                    "START RIDE"
-                                },
-                            color = Color.Black,
-                            fontWeight =
-                                FontWeight.Bold,
-                            fontSize = 16.sp,
-                            letterSpacing = 1.sp
-                        )
+                        HorizontalDivider()
                     }
+                }
+            }, confirmButton = { TextButton(onClick = { historyOpen = false }) { Text("Close") } })
+    }
+}
+
+@Composable
+private fun NavIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String,
+    highlighted: Boolean = false, onClick: () -> Unit) {
+    Surface(onClick = onClick, modifier = Modifier.size(54.dp), shape = CircleShape,
+        color = NavSurface, contentColor = if (highlighted) NavAccent else Color.White, shadowElevation = 3.dp) {
+        Box(contentAlignment = Alignment.Center) { Icon(icon, label, Modifier.size(23.dp)) }
+    }
+}
+
+@Composable
+private fun ManeuverCard(active: NavigationState.Active, muted: Boolean, unavailable: Boolean) {
+    val progress = active.progress
+    val guiding = active.status == NavigationState.Status.GUIDING && progress != null
+    val next = progress?.next
+    val label = when (active.status) {
+        NavigationState.Status.GUIDING -> next?.instruction.orEmpty()
+        NavigationState.Status.LOCATING -> "Waiting for accurate GPS"
+        NavigationState.Status.CHECKING_ROUTE -> "Checking your position"
+        NavigationState.Status.REROUTING -> "Recalculating route…"
+        NavigationState.Status.REROUTE_FAILED -> "Route unavailable · retrying when possible"
+    }
+    Surface(color = NavSurface, shape = RoundedCornerShape(24.dp), shadowElevation = 4.dp) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                val icon = if (!guiding) Icons.Default.GpsNotFixed else when (next?.direction) {
+                    Direction.LEFT -> Icons.Default.TurnLeft
+                    Direction.RIGHT -> Icons.Default.TurnRight
+                    Direction.ROUNDABOUT -> Icons.Default.RoundaboutRight
+                    Direction.U_TURN -> Icons.Default.UTurnLeft
+                    Direction.ARRIVAL -> Icons.Default.Place
+                    else -> Icons.Default.Straight
+                }
+                Icon(icon, null, Modifier.size(38.dp), tint = if (guiding) NavAccent else NavWarning)
+                Column(Modifier.weight(1f)) {
+                    if (guiding && progress != null) {
+                        Text(distanceLabel(progress.nextDistance), color = Color.White,
+                            style = TextStyle(fontSize = 31.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"))
+                    }
+                    Text(label, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis)
                 }
             }
-        }
-
-        /*
-         * Save ride dialog.
-         */
-        if (showNameDialog) {
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Color.Black.copy(
-                            alpha = 0.8f
-                        )
-                    )
-                    .clickable(
-                        enabled = false
-                    ) {},
-                contentAlignment =
-                    Alignment.Center
-            ) {
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth(0.85f)
-                        .background(
-                            Color(0xFF1E1E1E),
-                            RoundedCornerShape(16.dp)
-                        )
-                        .padding(24.dp),
-                    horizontalAlignment =
-                        Alignment.CenterHorizontally
-                ) {
-
-                    Text(
-                        text = "Name Your Ride",
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight =
-                            FontWeight.Bold
-                    )
-
-                    Spacer(
-                        modifier = Modifier.height(16.dp)
-                    )
-
-                    OutlinedTextField(
-                        value = pendingRideName,
-                        onValueChange = {
-                            pendingRideName = it
-                        },
-                        placeholder = {
-                            Text(
-                                text =
-                                    "e.g. Morning Commute",
-                                color = Color.Gray
-                            )
-                        },
-                        colors =
-                            OutlinedTextFieldDefaults.colors(
-                                focusedTextColor =
-                                    Color.White,
-                                unfocusedTextColor =
-                                    Color.White,
-                                focusedBorderColor =
-                                    Color(0xFF7ED4E0),
-                                unfocusedBorderColor =
-                                    Color.DarkGray
-                            ),
-                        singleLine = true,
-                        modifier =
-                            Modifier.fillMaxWidth()
-                    )
-
-                    Spacer(
-                        modifier = Modifier.height(24.dp)
-                    )
-
-                    Button(
-                        onClick = {
-
-                            val finalName =
-                                if (
-                                    pendingRideName
-                                        .isNotBlank()
-                                ) {
-                                    pendingRideName
-                                } else {
-                                    "Unnamed Ride"
-                                }
-
-                            locationService?.stopTracking()
-
-                            showNameDialog = false
-                            pendingRideName = ""
-                        },
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .height(50.dp),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor =
-                                    Color(0xFF7ED4E0)
-                            ),
-                        shape =
-                            RoundedCornerShape(
-                                12.dp
-                            )
-                    ) {
-                        Text(
-                            text = "Save Ride",
-                            color = Color.Black,
-                            fontWeight =
-                                FontWeight.Bold,
-                            fontSize = 16.sp
-                        )
-                    }
-                }
+            val following = progress?.following
+            if (guiding && next != null && following != null && following.atMeters - next.atMeters in 12.0..140.0) {
+                Text("Then ${following.instruction.replaceFirstChar { it.lowercase() }}",
+                    color = NavMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            if (active.status == NavigationState.Status.REROUTING) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (unavailable || muted) Text(if (unavailable) "Spoken guidance unavailable" else "Voice muted",
+                color = NavMuted, fontSize = 12.sp)
         }
+    }
+}
 
-        /*
-         * Ride history overlay.
-         */
-        if (showRideHistory) {
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Color.Black.copy(
-                            alpha = 0.85f
-                        )
-                    )
-                    .clickable {
-                        showRideHistory = false
-                    }
-            ) {
-
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(
-                            horizontal = 24.dp
-                        )
-                        .fillMaxWidth()
-                        .clickable(
-                            enabled = false
-                        ) {}
-                ) {
-
-                    Text(
-                        text = "Ride History",
-                        color = Color.White,
-                        fontSize = 24.sp,
-                        fontWeight =
-                            FontWeight.Bold,
-                        modifier =
-                            Modifier
-                                .padding(
-                                    bottom = 16.dp
-                                )
-                                .align(
-                                    Alignment.CenterHorizontally
-                                )
-                    )
-
-                    if (rideList.isEmpty()) {
-
-                        Text(
-                            text = "No rides saved.",
-                            color = Color.Gray,
-                            fontSize = 16.sp,
-                            modifier =
-                                Modifier.align(
-                                    Alignment.CenterHorizontally
-                                )
-                        )
-
-                    } else {
-
-                        LazyColumn(
-                            modifier =
-                                Modifier.fillMaxHeight(
-                                    0.6f
-                                ),
-                            verticalArrangement =
-                                Arrangement.spacedBy(
-                                    12.dp
-                                )
-                        ) {
-
-                            items(
-                                rideList
-                            ) { ride ->
-
-                                Row(
-                                    modifier =
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .background(
-                                                Color(
-                                                    0xFF1E1E1E
-                                                ),
-                                                RoundedCornerShape(
-                                                    12.dp
-                                                )
-                                            )
-                                            .border(
-                                                1.dp,
-                                                Color.White.copy(
-                                                    alpha = 0.1f
-                                                ),
-                                                RoundedCornerShape(
-                                                    12.dp
-                                                )
-                                            )
-                                            .padding(
-                                                16.dp
-                                            )
-                                            .clickable {
-
-                                                selectedRide =
-                                                    ride
-
-                                                showRideHistory =
-                                                    false
-                                            },
-                                    verticalAlignment =
-                                        Alignment.CenterVertically
-                                ) {
-
-                                    Column(
-                                        modifier =
-                                            Modifier.weight(
-                                                1f
-                                            )
-                                    ) {
-
-                                        Text(
-                                            text = ride.name,
-                                            color =
-                                                Color.White,
-                                            fontSize =
-                                                18.sp,
-                                            fontWeight =
-                                                FontWeight.SemiBold
-                                        )
-
-                                        Text(
-                                            text =
-                                                "${String.format("%.2f", ride.distanceKm)} km • " +
-                                                        "${String.format("%.1f", ride.maxSpeedKmh)} km/h max",
-                                            color =
-                                                Color.Gray,
-                                            fontSize =
-                                                14.sp
-                                        )
-                                    }
-
-                                    Icon(
-                                        imageVector =
-                                            Icons.Default.Delete,
-                                        contentDescription =
-                                            "Delete Ride",
-                                        tint =
-                                            Color(0xFFE53935),
-                                        modifier =
-                                            Modifier
-                                                .size(28.dp)
-                                                .clickable {
-
-                                                    coroutineScope.launch(
-                                                        Dispatchers.IO
-                                                    ) {
-
-                                                        db.rideDao()
-                                                            .deleteRideById(
-                                                                ride.id
-                                                            )
-
-                                                        val updatedList =
-                                                            db.rideDao()
-                                                                .getAllRides()
-
-                                                        withContext(
-                                                            Dispatchers.Main
-                                                        ) {
-                                                            rideList =
-                                                                updatedList
-                                                        }
-                                                    }
-                                                }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+@Composable
+private fun RoutePreview(plan: RoutePlan, choose: (Int) -> Unit, clear: () -> Unit) {
+    PlanStatus(plan.destination, "${distanceLabel(plan.route.distance)} · ${durationLabel(plan.route.duration)} est. · Driving", clear)
+    if (plan.routes.size > 1) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            plan.routes.forEachIndexed { i, route ->
+                FilterChip(selected = i == plan.selected, onClick = { choose(i) }, modifier = Modifier.weight(1f),
+                    label = { Text(if (i == 0) "Route 1" else "Route ${i + 1} · ${durationLabel(route.duration)}",
+                        maxLines = 1, overflow = TextOverflow.Ellipsis) })
             }
         }
     }
 }
 
-/*
- * Builds one LineString feature per consecutive pair of located telemetry
- * points and tags each segment with the ending point's speed.
- */
+@Composable
+private fun PlanStatus(place: Destination, detail: String, clear: () -> Unit,
+    loading: Boolean = false, retry: (() -> Unit)? = null) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(place.name, fontSize = 19.sp, color = Color.White, fontWeight = FontWeight.SemiBold,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(place.address.ifBlank { coordinateLabel(place.coordinate) },
+                color = NavMuted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(detail, color = if (retry != null) NavWarning else NavAccent, fontSize = 14.sp)
+        }
+        IconButton(onClick = clear) { Icon(Icons.Default.Close, "Clear destination", tint = Color.White) }
+    }
+    if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (retry != null) TextButton(onClick = retry) { Text("Retry route") }
+}
+
+@Composable
+private fun NavigationSummary(progress: Progress) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        RideNumber("Arrive around", DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(progress.etaMs)), "", accent = true)
+        RideNumber("Time left", durationLabel(progress.seconds), "", accent = true)
+        RideNumber("Distance left", distanceLabel(progress.remaining), "", accent = true)
+    }
+    HorizontalDivider(color = NavElevated)
+}
+
+@Composable
+private fun RideNumber(label: String, number: String, unit: String, accent: Boolean = false) {
+    Column(horizontalAlignment = Alignment.Start) {
+        Text(label, color = NavMuted, fontSize = 11.sp, maxLines = 1)
+        Text(number, color = if (accent) NavAccent else Color.White, maxLines = 1,
+            style = TextStyle(fontSize = if (accent) 19.sp else 23.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"))
+        if (unit.isNotEmpty()) Text(unit, color = NavAccent, fontSize = 11.sp)
+    }
+}
+
 fun speedGradientFeatureCollection(
     points: List<TelemetryPoint>
 ): FeatureCollection {
@@ -2160,106 +525,6 @@ fun speedGradientFeatureCollection(
     )
 }
 
-fun computeBoundingBox(
-    points: List<Point>
-): LatLngBounds? {
-
-    if (points.isEmpty()) {
-        return null
-    }
-
-    var minLat =
-        points[0].latitude()
-
-    var maxLat =
-        points[0].latitude()
-
-    var minLng =
-        points[0].longitude()
-
-    var maxLng =
-        points[0].longitude()
-
-    for (point in points) {
-
-        val lat =
-            point.latitude()
-
-        val lng =
-            point.longitude()
-
-        if (lat < minLat) {
-            minLat = lat
-        }
-
-        if (lat > maxLat) {
-            maxLat = lat
-        }
-
-        if (lng < minLng) {
-            minLng = lng
-        }
-
-        if (lng > maxLng) {
-            maxLng = lng
-        }
-    }
-
-    return LatLngBounds.Builder()
-        .include(
-            LatLng(
-                minLat,
-                minLng
-            )
-        )
-        .include(
-            LatLng(
-                maxLat,
-                maxLng
-            )
-        )
-        .build()
-}
-
-@Composable
-fun MetricItem(
-    title: String,
-    value: String,
-    label: String,
-    modifier: Modifier = Modifier,
-    compact: Boolean = false
-) {
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(
-            text = title,
-            color = Color.Gray.copy(alpha = 0.8f),
-            fontSize = if (compact) 10.sp else 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 1.sp
-        )
-
-        Spacer(
-            modifier = Modifier.height(2.dp)
-        )
-
-        Text(
-            text = value,
-            color = Color.White,
-            fontSize = if (compact) 24.sp else 28.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        Text(
-            text = label,
-            color = Color(0xFF7ED4E0),
-            fontSize = if (compact) 12.sp else 13.sp
-        )
-    }
-}
-
 @Composable
 fun SlideToStopButton(
     onStop: () -> Unit
@@ -2268,6 +533,12 @@ fun SlideToStopButton(
         modifier = Modifier
             .fillMaxWidth()
             .height(64.dp)
+            .semantics {
+                customActions = listOf(CustomAccessibilityAction("Stop ride") {
+                    onStop()
+                    true
+                })
+            }
             .background(
                 Color(0xFF0F1720),
                 RoundedCornerShape(50)
