@@ -2,16 +2,7 @@ package com.example.smarthelmet
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.PendingIntent
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothSocket
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.hardware.usb.UsbDevice
-import android.hardware.usb.UsbManager
 import android.os.Bundle
 import android.os.Looper
 import android.widget.Toast
@@ -28,7 +19,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -45,99 +35,23 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
-import com.hoho.android.usbserial.driver.UsbSerialPort
-import com.hoho.android.usbserial.driver.UsbSerialProber
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.UUID
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var fusedLocationClient: FusedLocationProviderClient
+    // ============================================================
+    // LOCATION
+    // ============================================================
 
-    private val sppUuid: UUID =
-        UUID.fromString(
-            "00001101-0000-1000-8000-00805F9B34FB"
-        )
+    private lateinit var fusedLocationClient:
+            FusedLocationProviderClient
 
     private var latitude by mutableStateOf("--")
     private var longitude by mutableStateOf("--")
     private var speed by mutableStateOf("--")
     private var accuracy by mutableStateOf("--")
-
-    // ============================================================
-    // USB SERIAL - YOLO LAPTOP CONNECTION
-    // ============================================================
-
-    private lateinit var usbManager: UsbManager
-
-    private var usbSerialPort: UsbSerialPort? = null
-    private var usbReadThread: Thread? = null
-
-    private val usbPermissionAction =
-        "com.example.smarthelmet.USB_PERMISSION"
-
-    // ============================================================
-    // LILYGO BLUETOOTH SPP CONNECTION
-    // ============================================================
-
-    /*
-     * Unlike the old implementation, the SPP connection is kept open.
-     *
-     * This allows:
-     *
-     *     USB -> Android -> Bluetooth -> LilyGO
-     *
-     * to happen continuously during a ride.
-     */
-    private var helmetSocket: BluetoothSocket? = null
-
-    private var helmetOutputStream:
-            java.io.OutputStream? = null
-
-    private val helmetLock = Any()
-
-    // ============================================================
-    // USB BROADCAST RECEIVER
-    // ============================================================
-
-    private val usbPermissionReceiver =
-        object : BroadcastReceiver() {
-
-            override fun onReceive(
-                context: Context?,
-                intent: Intent?
-            ) {
-
-                when (intent?.action) {
-
-                    usbPermissionAction -> {
-
-                        val device =
-                            intent.getParcelableExtra<UsbDevice>(
-                                UsbManager.EXTRA_DEVICE
-                            )
-
-                        if (
-                            device != null &&
-                            usbManager.hasPermission(device)
-                        ) {
-                            connectToUsbSerial(device)
-                        }
-                    }
-
-                    UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-
-                        /*
-                         * A USB serial device has just been connected.
-                         */
-                        initializeUsbSerial()
-                    }
-                }
-            }
-        }
 
     // ============================================================
     // LOCATION
@@ -270,35 +184,44 @@ class MainActivity : ComponentActivity() {
     // CONTACT SYNC
     // ============================================================
 
-    @SuppressLint("MissingPermission")
+    @Suppress("UNUSED_PARAMETER")
     fun sendContactsToBluetooth(
         contacts: List<Contact>,
         riderName: String
     ) {
-
-        if (!hasBluetoothPermission()) {
+        if (!HelmetBluetoothManager.hasBluetoothConnectPermission(this)) {
             requestBluetoothPermission()
             return
         }
 
-        lifecycleScope.launch(
-            Dispatchers.IO
-        ) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val contactString =
+                contacts.joinToString(",") {
+                    "${it.name}|${it.number}"
+                }
 
-            try {
+            val contactsMessage =
+                "CONTACTS:$contactString\n"
 
-                /*
-                 * Reuse the same SPP connection used for
-                 * YOLO speed-limit messages.
-                 */
-                if (
-                    !ensureHelmetBluetoothConnection()
-                ) {
+            val result =
+                HelmetBluetoothManager.send(
+                    context = this@MainActivity,
+                    message = contactsMessage,
+                    description = "contacts (${contacts.size})",
+                    retryOnStaleSocket = true
+                )
 
-                    withContext(
-                        Dispatchers.Main
-                    ) {
+            withContext(Dispatchers.Main) {
+                when (result) {
+                    HelmetBluetoothManager.SendResult.SUCCESS -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Contacts Synced to Helmet!",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
 
+                    HelmetBluetoothManager.SendResult.DEVICE_NOT_PAIRED -> {
                         Toast.makeText(
                             this@MainActivity,
                             "SmartHelmet not found! Please pair it and make sure the helmet is on.",
@@ -306,78 +229,27 @@ class MainActivity : ComponentActivity() {
                         ).show()
                     }
 
-                    return@launch
-                }
-
-                /*
-                 * Send contacts.
-                 */
-                val contactString =
-                    contacts.joinToString(",") {
-                        "${it.name}|${it.number}"
+                    HelmetBluetoothManager.SendResult.BLUETOOTH_UNAVAILABLE,
+                    HelmetBluetoothManager.SendResult.BLUETOOTH_DISABLED -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Please enable Bluetooth and try again.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
 
-                val contactsMessage =
-                    "CONTACTS:$contactString\n"
+                    HelmetBluetoothManager.SendResult.PERMISSION_DENIED -> {
+                        requestBluetoothPermission()
+                    }
 
-                if (
-                    !writeToHelmet(
-                        contactsMessage
-                    )
-                ) {
-                    throw Exception(
-                        "Failed to send contacts"
-                    )
-                }
-
-                /*
-                 * Give LilyGO a small amount of time
-                 * to process the contacts.
-                 */
-                delay(500L)
-
-                /*
-                 * Send rider name.
-                 */
-                val ownerMessage =
-                    "OWNER:$riderName\n"
-
-                if (
-                    !writeToHelmet(
-                        ownerMessage
-                    )
-                ) {
-                    throw Exception(
-                        "Failed to send rider name"
-                    )
-                }
-
-                withContext(
-                    Dispatchers.Main
-                ) {
-
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Contacts & Profile Synced to Helmet!",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-
-            } catch (e: Exception) {
-
-                e.printStackTrace()
-
-                closeHelmetBluetooth()
-
-                withContext(
-                    Dispatchers.Main
-                ) {
-
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Connection failed! Is the helmet turned on?",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    HelmetBluetoothManager.SendResult.CONNECTION_FAILED,
+                    HelmetBluetoothManager.SendResult.WRITE_FAILED -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Connection failed! Is the helmet turned on?",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
         }
@@ -386,23 +258,6 @@ class MainActivity : ComponentActivity() {
     // ============================================================
     // BLUETOOTH PERMISSIONS
     // ============================================================
-
-    @SuppressLint("MissingPermission")
-    private fun hasBluetoothPermission(): Boolean {
-
-        if (
-            android.os.Build.VERSION.SDK_INT >=
-            android.os.Build.VERSION_CODES.S
-        ) {
-
-            return ActivityCompat.checkSelfPermission(
-                this,
-                Manifest.permission.BLUETOOTH_CONNECT
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-
-        return true
-    }
 
     private fun requestBluetoothPermission() {
 
@@ -428,554 +283,6 @@ class MainActivity : ComponentActivity() {
     }
 
     // ============================================================
-    // LILYGO BLUETOOTH CONNECTION
-    // ============================================================
-
-    @SuppressLint("MissingPermission")
-    private fun ensureHelmetBluetoothConnection(): Boolean {
-
-        synchronized(helmetLock) {
-
-            try {
-
-                /*
-                 * Already connected.
-                 */
-                if (
-                    helmetSocket?.isConnected == true &&
-                    helmetOutputStream != null
-                ) {
-
-                    return true
-                }
-
-                /*
-                 * Clean up any dead connection.
-                 */
-                closeHelmetBluetooth()
-
-                val bluetoothAdapter =
-                    BluetoothAdapter.getDefaultAdapter()
-
-                if (
-                    bluetoothAdapter == null ||
-                    !bluetoothAdapter.isEnabled
-                ) {
-
-                    return false
-                }
-
-                if (!hasBluetoothPermission()) {
-                    return false
-                }
-
-                /*
-                 * Find the already-paired LilyGO.
-                 */
-                val device =
-                    bluetoothAdapter.bondedDevices
-                        .find {
-                            it.name == "SmartHelmet"
-                        }
-                        ?: return false
-
-                /*
-                 * Create Bluetooth Classic SPP connection.
-                 */
-                val socket =
-                    device.createRfcommSocketToServiceRecord(
-                        sppUuid
-                    )
-
-                socket.connect()
-
-                helmetSocket = socket
-
-                helmetOutputStream =
-                    socket.outputStream
-
-                println(
-                    "[BT] Connected to SmartHelmet"
-                )
-
-                return true
-
-            } catch (e: Exception) {
-
-                e.printStackTrace()
-
-                closeHelmetBluetooth()
-
-                return false
-            }
-        }
-    }
-
-    // ============================================================
-    // SEND DATA TO LILYGO
-    // ============================================================
-
-    private fun writeToHelmet(
-        message: String
-    ): Boolean {
-
-        synchronized(helmetLock) {
-
-            return try {
-
-                val output =
-                    helmetOutputStream
-                        ?: return false
-
-                output.write(
-                    message.toByteArray(
-                        Charsets.UTF_8
-                    )
-                )
-
-                output.flush()
-
-                println(
-                    "[BT] Sent: ${message.trim()}"
-                )
-
-                true
-
-            } catch (e: Exception) {
-
-                e.printStackTrace()
-
-                closeHelmetBluetooth()
-
-                false
-            }
-        }
-    }
-
-    private fun closeHelmetBluetooth() {
-
-        synchronized(helmetLock) {
-
-            try {
-                helmetOutputStream?.close()
-            } catch (_: Exception) {
-            }
-
-            try {
-                helmetSocket?.close()
-            } catch (_: Exception) {
-            }
-
-            helmetOutputStream = null
-            helmetSocket = null
-        }
-    }
-
-    // ============================================================
-    // YOLO -> LILYGO
-    // ============================================================
-
-    private fun sendSpeedLimitToHelmet(
-        message: String
-    ) {
-
-        lifecycleScope.launch(
-            Dispatchers.IO
-        ) {
-
-            try {
-
-                /*
-                 * Make sure the LilyGO SPP connection exists.
-                 */
-                if (
-                    !ensureHelmetBluetoothConnection()
-                ) {
-
-                    println(
-                        "[BT] Could not connect to SmartHelmet"
-                    )
-
-                    return@launch
-                }
-
-                /*
-                 * The USB reader gives us:
-                 *
-                 *     L:50
-                 *
-                 * LilyGO expects:
-                 *
-                 *     L:50\n
-                 */
-                val formattedMessage =
-                    message.trim() + "\n"
-
-                if (
-                    writeToHelmet(
-                        formattedMessage
-                    )
-                ) {
-
-                    println(
-                        "[YOLO] Forwarded to LilyGO: ${message.trim()}"
-                    )
-                }
-
-            } catch (e: Exception) {
-
-                e.printStackTrace()
-            }
-        }
-    }
-
-    // ============================================================
-    // USB SERIAL INITIALIZATION
-    // ============================================================
-
-    private fun initializeUsbSerial() {
-
-        try {
-
-            val drivers =
-                UsbSerialProber
-                    .getDefaultProber()
-                    .findAllDrivers(
-                        usbManager
-                    )
-
-            if (drivers.isEmpty()) {
-
-                println(
-                    "[USB] No USB serial device found"
-                )
-
-                return
-            }
-
-            /*
-             * For now we use the first USB serial device.
-             */
-            val driver =
-                drivers[0]
-
-            val device =
-                driver.device
-
-            println(
-                "[USB] Found device: ${device.deviceName}"
-            )
-
-            if (
-                !usbManager.hasPermission(
-                    device
-                )
-            ) {
-
-                println(
-                    "[USB] Requesting USB permission"
-                )
-
-                val permissionIntent =
-                    PendingIntent.getBroadcast(
-                        this,
-                        0,
-                        Intent(
-                            usbPermissionAction
-                        ),
-                        PendingIntent.FLAG_IMMUTABLE
-                    )
-
-                usbManager.requestPermission(
-                    device,
-                    permissionIntent
-                )
-
-            } else {
-
-                connectToUsbSerial(
-                    device
-                )
-            }
-
-        } catch (e: Exception) {
-
-            e.printStackTrace()
-
-            println(
-                "[USB] Initialization failed: ${e.message}"
-            )
-        }
-    }
-
-    // ============================================================
-    // USB SERIAL CONNECTION
-    // ============================================================
-
-    private fun connectToUsbSerial(
-        device: UsbDevice
-    ) {
-
-        try {
-
-            val driver =
-                UsbSerialProber
-                    .getDefaultProber()
-                    .probeDevice(
-                        device
-                    )
-
-            if (driver == null) {
-
-                println(
-                    "[USB] No compatible serial driver found"
-                )
-
-                return
-            }
-
-            val connection =
-                usbManager.openDevice(
-                    device
-                )
-
-            if (connection == null) {
-
-                println(
-                    "[USB] Could not open USB device"
-                )
-
-                return
-            }
-
-            /*
-             * Use the first serial port.
-             */
-            val port =
-                driver.ports[0]
-
-            /*
-             * Open serial connection.
-             */
-            port.open(
-                connection
-            )
-
-            /*
-             * IMPORTANT:
-             *
-             * This must match the baud rate used by
-             * the laptop YOLO Python program.
-             */
-            port.setParameters(
-                115200,
-                8,
-                UsbSerialPort.STOPBITS_1,
-                UsbSerialPort.PARITY_NONE
-            )
-
-            usbSerialPort =
-                port
-
-            println(
-                "[USB] Serial connected at 115200 baud"
-            )
-
-            startUsbReadThread()
-
-        } catch (e: Exception) {
-
-            e.printStackTrace()
-
-            println(
-                "[USB] Connection failed: ${e.message}"
-            )
-        }
-    }
-
-    // ============================================================
-    // USB SERIAL READER
-    // ============================================================
-
-    private fun startUsbReadThread() {
-
-        /*
-         * Stop an old reader if one exists.
-         */
-        usbReadThread?.interrupt()
-
-        usbReadThread =
-            Thread {
-
-                val buffer =
-                    ByteArray(
-                        4096
-                    )
-
-                val messageBuffer =
-                    StringBuilder()
-
-                println(
-                    "[USB] Reader started"
-                )
-
-                while (
-                    !Thread.currentThread()
-                        .isInterrupted
-                ) {
-
-                    try {
-
-                        val port =
-                            usbSerialPort
-                                ?: break
-
-                        /*
-                         * Wait up to 1 second for serial data.
-                         */
-                        val length =
-                            port.read(
-                                buffer,
-                                1000
-                            )
-
-                        if (length <= 0) {
-                            continue
-                        }
-
-                        val incoming =
-                            String(
-                                buffer,
-                                0,
-                                length,
-                                Charsets.UTF_8
-                            )
-
-                        /*
-                         * Append the incoming bytes.
-                         *
-                         * Serial data is not guaranteed to arrive
-                         * in exactly the same chunks that Python sent.
-                         */
-                        messageBuffer.append(
-                            incoming
-                        )
-
-                        /*
-                         * Process complete newline-terminated messages.
-                         */
-                        while (
-                            messageBuffer.contains(
-                                "\n"
-                            )
-                        ) {
-
-                            val newlineIndex =
-                                messageBuffer.indexOf(
-                                    "\n"
-                                )
-
-                            val message =
-                                messageBuffer
-                                    .substring(
-                                        0,
-                                        newlineIndex
-                                    )
-                                    .trim()
-
-                            /*
-                             * Remove the processed message
-                             * including the newline.
-                             */
-                            messageBuffer.delete(
-                                0,
-                                newlineIndex + 1
-                            )
-
-                            if (
-                                message.isNotEmpty()
-                            ) {
-
-                                println(
-                                    "[USB] Received: $message"
-                                )
-
-                                handleUsbMessage(
-                                    message
-                                )
-                            }
-                        }
-
-                    } catch (e: Exception) {
-
-                        if (
-                            !Thread.currentThread()
-                                .isInterrupted
-                        ) {
-
-                            e.printStackTrace()
-                        }
-
-                        break
-                    }
-                }
-
-                println(
-                    "[USB] Reader stopped"
-                )
-            }
-
-        usbReadThread?.start()
-    }
-
-    // ============================================================
-    // USB MESSAGE HANDLER
-    // ============================================================
-
-    private fun handleUsbMessage(
-        message: String
-    ) {
-
-        /*
-         * YOLO speed-limit messages:
-         *
-         * L:30
-         * L:40
-         * L:50
-         * L:60
-         * L:70
-         * L:80
-         *
-         * L:0 means the speed limit was cleared.
-         */
-        if (
-            message.startsWith("L:")
-        ) {
-
-            sendSpeedLimitToHelmet(
-                message
-            )
-        }
-    }
-
-    // ============================================================
-    // CLOSE USB
-    // ============================================================
-
-    private fun closeUsbSerial() {
-
-        usbReadThread?.interrupt()
-        usbReadThread = null
-
-        try {
-            usbSerialPort?.close()
-        } catch (_: Exception) {
-        }
-
-        usbSerialPort = null
-    }
-
-    // ============================================================
     // ACTIVITY
     // ============================================================
 
@@ -987,19 +294,21 @@ class MainActivity : ComponentActivity() {
             savedInstanceState
         )
 
-        /*
-         * Keep modern edge-to-edge support.
-         */
+        // --------------------------------------------------------
+        // EDGE TO EDGE
+        // --------------------------------------------------------
+
         enableEdgeToEdge()
 
-        /*
-         * Enter immersive mode.
-         */
+        // --------------------------------------------------------
+        // IMMERSIVE MODE
+        // --------------------------------------------------------
+
         hideSystemBars()
 
-        // ========================================================
+        // --------------------------------------------------------
         // LOCATION
-        // ========================================================
+        // --------------------------------------------------------
 
         fusedLocationClient =
             LocationServices
@@ -1018,47 +327,9 @@ class MainActivity : ComponentActivity() {
             requestLocationPermission()
         }
 
-        // ========================================================
-        // USB SERIAL
-        // ========================================================
-
-        usbManager =
-            getSystemService(
-                Context.USB_SERVICE
-            ) as UsbManager
-
-        val usbIntentFilter =
-            IntentFilter().apply {
-
-                addAction(
-                    usbPermissionAction
-                )
-
-                addAction(
-                    UsbManager.ACTION_USB_DEVICE_ATTACHED
-                )
-            }
-
-        /*
-         * Android 13+ requires a receiver export flag
-         * when registering a dynamic receiver.
-         */
-        ContextCompat.registerReceiver(
-            this,
-            usbPermissionReceiver,
-            usbIntentFilter,
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-
-        /*
-         * Check whether the USB serial device is already
-         * connected when the app starts.
-         */
-        initializeUsbSerial()
-
-        // ========================================================
+        // --------------------------------------------------------
         // UI
-        // ========================================================
+        // --------------------------------------------------------
 
         setContent {
 
@@ -1091,6 +362,10 @@ class MainActivity : ComponentActivity() {
                         }
                     ) {
 
+                        // ------------------------------------------------
+                        // HOME
+                        // ------------------------------------------------
+
                         composable(
                             BottomNavItem.Home.route
                         ) {
@@ -1100,6 +375,10 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        // ------------------------------------------------
+                        // CONTACTS
+                        // ------------------------------------------------
+
                         composable(
                             BottomNavItem.Contacts.route
                         ) {
@@ -1108,6 +387,10 @@ class MainActivity : ComponentActivity() {
                                 navController
                             )
                         }
+
+                        // ------------------------------------------------
+                        // TELEMETRY
+                        // ------------------------------------------------
 
                         composable(
                             BottomNavItem.Telemetry.route
@@ -1122,6 +405,10 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        // ------------------------------------------------
+                        // HELPLINES
+                        // ------------------------------------------------
+
                         composable(
                             BottomNavItem.Helplines.route
                         ) {
@@ -1131,6 +418,10 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+
+                    // ----------------------------------------------------
+                    // BOTTOM NAVIGATION
+                    // ----------------------------------------------------
 
                     Box(
                         modifier =
@@ -1157,9 +448,6 @@ class MainActivity : ComponentActivity() {
 
         super.onResume()
 
-        /*
-         * Re-hide system bars.
-         */
         hideSystemBars()
 
         if (
@@ -1167,17 +455,6 @@ class MainActivity : ComponentActivity() {
         ) {
 
             startLocationUpdates()
-        }
-
-        /*
-         * Check for the USB device again when
-         * returning to the app.
-         */
-        if (
-            ::usbManager.isInitialized
-        ) {
-
-            initializeUsbSerial()
         }
     }
 
@@ -1217,6 +494,10 @@ class MainActivity : ComponentActivity() {
 
         when (requestCode) {
 
+            // ----------------------------------------------------
+            // LOCATION
+            // ----------------------------------------------------
+
             LOCATION_PERMISSION_REQUEST_CODE -> {
 
                 if (
@@ -1234,6 +515,10 @@ class MainActivity : ComponentActivity() {
                     ).show()
                 }
             }
+
+            // ----------------------------------------------------
+            // BLUETOOTH
+            // ----------------------------------------------------
 
             BLUETOOTH_PERMISSION_REQUEST_CODE -> {
 
@@ -1268,6 +553,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
 
+        // --------------------------------------------------------
+        // LOCATION
+        // --------------------------------------------------------
+
         try {
 
             fusedLocationClient
@@ -1280,26 +569,12 @@ class MainActivity : ComponentActivity() {
             e.printStackTrace()
         }
 
-        /*
-         * Stop USB reader and close USB serial.
-         */
-        closeUsbSerial()
+        // --------------------------------------------------------
+        // HELMET BLUETOOTH
+        // --------------------------------------------------------
 
-        /*
-         * Close persistent LilyGO SPP connection.
-         */
-        closeHelmetBluetooth()
-
-        /*
-         * Remove USB broadcast receiver.
-         */
-        try {
-
-            unregisterReceiver(
-                usbPermissionReceiver
-            )
-
-        } catch (_: Exception) {
+        if (!LocationService.isRideActive()) {
+            HelmetBluetoothManager.disconnectAsync()
         }
 
         super.onDestroy()

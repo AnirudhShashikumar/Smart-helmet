@@ -1,13 +1,10 @@
 package com.example.smarthelmet
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -38,13 +35,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import org.maplibre.geojson.Point
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.UUID
 import kotlin.math.abs
 
 class LocationService : Service() {
@@ -57,25 +51,7 @@ class LocationService : Service() {
     private val serviceScope =
         CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    /*
-     * Prevent overlapping Bluetooth operations.
-     *
-     * Speed and location messages both use the same SPP socket,
-     * so they must never try to connect/write simultaneously.
-     */
-    private val bluetoothMutex = Mutex()
-
     private var snapJob: Job? = null
-
-    /*
-     * Persistent Bluetooth SPP connection to LilyGO.
-     */
-    private var telemetrySocket: BluetoothSocket? = null
-
-    private val sppUuid: UUID =
-        UUID.fromString(
-            "00001101-0000-1000-8000-00805F9B34FB"
-        )
 
     /*
      * Route data.
@@ -132,7 +108,7 @@ class LocationService : Service() {
 
     private var lastSampledSpeedKmh = -1f
 
-    private var lastBluetoothSendTime = 0L
+
 
     /*
      * Phone location is sent approximately once per second.
@@ -173,6 +149,10 @@ class LocationService : Service() {
                             ?: return
 
                     /*
+                     * --------------------------------------------------------
+                     * GPS QUALITY
+                     * --------------------------------------------------------
+                     *
                      * Ignore poor-quality GPS fixes.
                      */
                     if (
@@ -183,9 +163,22 @@ class LocationService : Service() {
                     }
 
                     /*
-                     * GPS speed is m/s.
-                     * Convert to km/h.
+                     * --------------------------------------------------------
+                     * CURRENT SPEED
+                     * --------------------------------------------------------
+                     *
+                     * Android GPS speed is provided in m/s.
+                     * Convert it to km/h.
+                     *
+                     * This speed is still used by the Android app for:
+                     * - current speed
+                     * - maximum speed
+                     * - ride analytics
+                     * - speed history
+                     *
+                     * It is NOT sent to the LilyGO.
                      */
+
                     var currentSpeedKmh =
                         location.speed * 3.6f
 
@@ -197,8 +190,11 @@ class LocationService : Service() {
                     }
 
                     /*
-                     * Update maximum speed.
+                     * --------------------------------------------------------
+                     * MAXIMUM SPEED
+                     * --------------------------------------------------------
                      */
+
                     if (
                         currentSpeedKmh >
                         _maxSpeed.value
@@ -212,9 +208,16 @@ class LocationService : Service() {
                         System.currentTimeMillis()
 
                     /*
-                     * ------------------------------------------
+                     * --------------------------------------------------------
                      * SPEED HISTORY
-                     * ------------------------------------------
+                     * --------------------------------------------------------
+                     *
+                     * Keep recording speed history for the Android app.
+                     *
+                     * A new point is stored when:
+                     * - this is the first speed sample
+                     * - 5 seconds have passed
+                     * - speed changed by at least 5 km/h
                      */
 
                     val timeSinceLastSample =
@@ -258,52 +261,15 @@ class LocationService : Service() {
                     }
 
                     /*
-                     * ------------------------------------------
-                     * BLUETOOTH SPEED
-                     * ------------------------------------------
-                     *
-                     * Existing protocol:
-                     *
-                     * S:67
-                     */
-
-                    val timeSinceLastSpeedSend =
-                        currentTime -
-                                lastBluetoothSendTime
-
-                    val requiredSpeedInterval =
-                        if (currentSpeedKmh >= 10f) {
-                            500L
-                        } else {
-                            2000L
-                        }
-
-                    if (
-                        timeSinceLastSpeedSend >=
-                        requiredSpeedInterval
-                    ) {
-
-                        sendTelemetryToHelmet(
-                            "S:${currentSpeedKmh.toInt()}\n",
-                            "speed ${currentSpeedKmh.toInt()} km/h"
-                        )
-
-                        lastBluetoothSendTime =
-                            currentTime
-                    }
-
-                    /*
-                     * ------------------------------------------
+                     * --------------------------------------------------------
                      * BLUETOOTH PHONE LOCATION
-                     * ------------------------------------------
+                     * --------------------------------------------------------
                      *
-                     * Send:
+                     * Send ONLY:
                      *
-                     * LOC:12.971600,77.594600
+                     * LOC:12.971600,77.594600\n
                      *
-                     * The LilyGO stores the latest value.
-                     * This means the SOS button can immediately
-                     * use the most recent phone location.
+                     * Routed through the shared HelmetBluetoothManager SPP socket.
                      */
 
                     val timeSinceLastLocationSend =
@@ -311,8 +277,7 @@ class LocationService : Service() {
                                 lastLocationSendTime
 
                     if (
-                        timeSinceLastLocationSend >=
-                        1000L
+                        timeSinceLastLocationSend >= 1000L
                     ) {
 
                         val locationMessage =
@@ -332,14 +297,13 @@ class LocationService : Service() {
                     }
 
                     /*
-                     * ------------------------------------------
+                     * --------------------------------------------------------
                      * ROUTE RECORDING
-                     * ------------------------------------------
-                     */
-
-                    /*
+                     * --------------------------------------------------------
+                     *
                      * Do not record route points while stopped.
                      */
+
                     if (currentSpeedKmh == 0f) {
                         return
                     }
@@ -370,7 +334,7 @@ class LocationService : Service() {
                         )
 
                         /*
-                         * Ignore movement smaller than 5m.
+                         * Ignore movement smaller than 5 metres.
                          */
                         if (results[0] < 5.0f) {
                             return
@@ -411,180 +375,31 @@ class LocationService : Service() {
 
     /*
      * ------------------------------------------
-     * BLUETOOTH PERMISSION
+     * SHARED BLUETOOTH TELEMETRY
      * ------------------------------------------
+     *
+     * Sends LOC:<lat>,<lng>\n through HelmetBluetoothManager so ride
+     * telemetry and contact sync share one serialized SPP socket.
      */
 
-    private fun hasBluetoothConnectPermission(): Boolean {
-
-        if (
-            Build.VERSION.SDK_INT <
-            Build.VERSION_CODES.S
-        ) {
-            return true
-        }
-
-        return ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.BLUETOOTH_CONNECT
-        ) == PackageManager.PERMISSION_GRANTED
-    }
-
-    /*
-     * ------------------------------------------
-     * GENERIC BLUETOOTH TELEMETRY
-     * ------------------------------------------
-     *
-     * Both:
-     *
-     * S:67
-     *
-     * and:
-     *
-     * LOC:12.9716,77.5946
-     *
-     * go through this function.
-     *
-     * This guarantees that only ONE SPP connection
-     * is used.
-     */
-
-    @SuppressLint("MissingPermission")
     private fun sendTelemetryToHelmet(
         message: String,
         description: String
     ) {
-
         serviceScope.launch(Dispatchers.IO) {
+            val result =
+                HelmetBluetoothManager.send(
+                    context = this@LocationService,
+                    message = message,
+                    description = description,
+                    retryOnStaleSocket = false
+                )
 
-            bluetoothMutex.withLock {
-
-                if (!hasBluetoothConnectPermission()) {
-
-                    Log.w(
-                        TAG,
-                        "Bluetooth telemetry skipped: BLUETOOTH_CONNECT not granted"
-                    )
-
-                    return@withLock
-                }
-
-                try {
-
-                    val adapter =
-                        BluetoothAdapter.getDefaultAdapter()
-
-                    if (adapter == null) {
-
-                        Log.w(
-                            TAG,
-                            "Bluetooth adapter is unavailable"
-                        )
-
-                        return@withLock
-                    }
-
-                    if (!adapter.isEnabled) {
-
-                        Log.w(
-                            TAG,
-                            "Bluetooth is disabled"
-                        )
-
-                        return@withLock
-                    }
-
-                    /*
-                     * Reuse existing connection.
-                     */
-                    if (
-                        telemetrySocket == null ||
-                        !telemetrySocket!!.isConnected
-                    ) {
-
-                        val device =
-                            adapter.bondedDevices
-                                .find {
-                                    it.name ==
-                                            "SmartHelmet"
-                                }
-
-                        if (device == null) {
-
-                            Log.w(
-                                TAG,
-                                "Paired SmartHelmet device not found"
-                            )
-
-                            return@withLock
-                        }
-
-                        Log.d(
-                            TAG,
-                            "Connecting to SmartHelmet for telemetry"
-                        )
-
-                        telemetrySocket =
-                            device.createRfcommSocketToServiceRecord(
-                                sppUuid
-                            )
-
-                        telemetrySocket?.connect()
-                    }
-
-                    if (
-                        telemetrySocket?.isConnected ==
-                        true
-                    ) {
-
-                        telemetrySocket
-                            ?.outputStream
-                            ?.write(
-                                message.toByteArray(
-                                    Charsets.UTF_8
-                                )
-                            )
-
-                        telemetrySocket
-                            ?.outputStream
-                            ?.flush()
-
-                        Log.d(
-                            TAG,
-                            "Sent telemetry: $description"
-                        )
-
-                    } else {
-
-                        Log.w(
-                            TAG,
-                            "Bluetooth socket is not connected"
-                        )
-                    }
-
-                } catch (e: Exception) {
-
-                    Log.e(
-                        TAG,
-                        "Failed to send telemetry: $description",
-                        e
-                    )
-
-                    try {
-
-                        telemetrySocket?.close()
-
-                    } catch (closeException: Exception) {
-
-                        Log.w(
-                            TAG,
-                            "Failed to close Bluetooth socket",
-                            closeException
-                        )
-                    }
-
-                    telemetrySocket = null
-                }
+            if (result != HelmetBluetoothManager.SendResult.SUCCESS) {
+                Log.w(
+                    TAG,
+                    "Bluetooth telemetry not sent ($description): $result"
+                )
             }
         }
     }
@@ -644,8 +459,7 @@ class LocationService : Service() {
         lastSampledSpeedKmh =
             -1f
 
-        lastBluetoothSendTime =
-            0L
+
 
         lastLocationSendTime =
             0L
@@ -848,22 +662,9 @@ class LocationService : Service() {
         snapJob = null
 
         /*
-         * Close Bluetooth connection when ride ends.
+         * Close shared Bluetooth connection when ride ends.
          */
-        try {
-
-            telemetrySocket?.close()
-
-        } catch (e: Exception) {
-
-            Log.w(
-                TAG,
-                "Failed to close Bluetooth socket",
-                e
-            )
-        }
-
-        telemetrySocket = null
+        HelmetBluetoothManager.disconnectAsync()
 
         try {
 
@@ -1087,20 +888,7 @@ class LocationService : Service() {
             )
         }
 
-        try {
-
-            telemetrySocket?.close()
-
-        } catch (e: Exception) {
-
-            Log.w(
-                TAG,
-                "Failed to close Bluetooth socket",
-                e
-            )
-        }
-
-        telemetrySocket = null
+        HelmetBluetoothManager.disconnectAsync()
 
         _isTracking.value =
             false
