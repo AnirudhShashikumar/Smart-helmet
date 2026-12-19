@@ -4,6 +4,11 @@ plugins {
     id("com.google.devtools.ksp") version "2.2.10-2.0.2"
 }
 
+fun endpointLiteral(value: String) = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+val photonUrl = providers.gradleProperty("shelmet.photonUrl").orNull
+val osrmUrl = providers.gradleProperty("shelmet.osrmUrl").orNull
+
 android {
     namespace = "com.example.smarthelmet"
 
@@ -24,7 +29,13 @@ android {
     }
 
     buildTypes {
+        debug {
+            buildConfigField("String", "PHOTON_URL", endpointLiteral(photonUrl ?: "https://photon.komoot.io"))
+            buildConfigField("String", "OSRM_URL", endpointLiteral(osrmUrl ?: "https://router.project-osrm.org"))
+        }
         release {
+            buildConfigField("String", "PHOTON_URL", endpointLiteral(photonUrl.orEmpty()))
+            buildConfigField("String", "OSRM_URL", endpointLiteral(osrmUrl.orEmpty()))
             optimization {
                 enable = false
             }
@@ -38,6 +49,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -62,8 +74,6 @@ dependencies {
 
     // MapLibre for OpenStreetMap rendering
     implementation("org.maplibre.gl:android-sdk:11.0.0")
-
-    implementation("com.github.mik3y:usb-serial-for-android:3.7.0")
 
     val roomVersion = "2.6.1"
     implementation("androidx.room:room-runtime:$roomVersion")

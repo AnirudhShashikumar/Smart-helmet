@@ -2,6 +2,7 @@ package com.example.smarthelmet
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Looper
@@ -13,6 +14,7 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,9 +25,13 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.smarthelmet.geofence.GeofenceManager
 import com.example.smarthelmet.models.BottomNavItem
 import com.example.smarthelmet.models.Contact
 import com.example.smarthelmet.ui.theme.SmartHelmetTheme
@@ -42,20 +48,17 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
 
     // ============================================================
-    // LOCATION
+    // LOCATION & NAVIGATION STATE
     // ============================================================
 
-    private lateinit var fusedLocationClient:
-            FusedLocationProviderClient
+    private lateinit var fusedLocationClient: FusedLocationProviderClient
 
     private var latitude by mutableStateOf("--")
     private var longitude by mutableStateOf("--")
     private var speed by mutableStateOf("--")
     private var accuracy by mutableStateOf("--")
-
-    // ============================================================
-    // LOCATION
-    // ============================================================
+    private var openLiveData by mutableStateOf(false)
+    private var pendingNavigationRoute by mutableStateOf<String?>(null)
 
     private val locationCallback =
         object : LocationCallback() {
@@ -63,7 +66,6 @@ class MainActivity : ComponentActivity() {
             override fun onLocationResult(
                 locationResult: LocationResult
             ) {
-
                 val location =
                     locationResult.lastLocation
                         ?: return
@@ -102,7 +104,6 @@ class MainActivity : ComponentActivity() {
         }
 
     private fun hasLocationPermission(): Boolean {
-
         val fineGranted =
             ActivityCompat.checkSelfPermission(
                 this,
@@ -119,7 +120,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestLocationPermission() {
-
         ActivityCompat.requestPermissions(
             this,
             arrayOf(
@@ -132,7 +132,6 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("MissingPermission")
     private fun startLocationUpdates() {
-
         if (!hasLocationPermission()) {
             return
         }
@@ -146,15 +145,12 @@ class MainActivity : ComponentActivity() {
                 .build()
 
         try {
-
             fusedLocationClient.requestLocationUpdates(
                 locationRequest,
                 locationCallback,
                 Looper.getMainLooper()
             )
-
         } catch (e: SecurityException) {
-
             e.printStackTrace()
         }
     }
@@ -164,7 +160,6 @@ class MainActivity : ComponentActivity() {
     // ============================================================
 
     private fun hideSystemBars() {
-
         val controller =
             WindowCompat.getInsetsController(
                 window,
@@ -181,7 +176,7 @@ class MainActivity : ComponentActivity() {
     }
 
     // ============================================================
-    // CONTACT SYNC
+    // CONTACT SYNC (RASPBERRY PI BLUETOOTH SPP)
     // ============================================================
 
     @Suppress("UNUSED_PARAMETER")
@@ -260,12 +255,10 @@ class MainActivity : ComponentActivity() {
     // ============================================================
 
     private fun requestBluetoothPermission() {
-
         if (
             android.os.Build.VERSION.SDK_INT >=
             android.os.Build.VERSION_CODES.S
         ) {
-
             ActivityCompat.requestPermissions(
                 this,
                 arrayOf(
@@ -289,10 +282,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(
         savedInstanceState: Bundle?
     ) {
-
-        super.onCreate(
-            savedInstanceState
-        )
+        super.onCreate(savedInstanceState)
 
         // --------------------------------------------------------
         // EDGE TO EDGE
@@ -312,19 +302,37 @@ class MainActivity : ComponentActivity() {
 
         fusedLocationClient =
             LocationServices
-                .getFusedLocationProviderClient(
-                    this
-                )
+                .getFusedLocationProviderClient(this)
 
-        if (
-            hasLocationPermission()
-        ) {
-
+        if (hasLocationPermission()) {
             startLocationUpdates()
-
         } else {
-
             requestLocationPermission()
+        }
+
+        // --------------------------------------------------------
+        // BORROWER MODE RESTORE
+        // --------------------------------------------------------
+
+        // Restore persisted Borrower Mode geofence state (never auto-activates if ended).
+        lifecycleScope.launch(Dispatchers.IO) {
+            val geofenceState = GeofenceManager.ensureLoaded(applicationContext)
+            if (geofenceState.isActive && hasLocationPermission()) {
+                withContext(Dispatchers.Main) {
+                    LocationService.startGeofenceMonitoring(applicationContext)
+                }
+            }
+        }
+
+        // --------------------------------------------------------
+        // INTENT ROUTING (NAVIGATION & BORROWER BREACH ALERTS)
+        // --------------------------------------------------------
+
+        openLiveData = intent.getBooleanExtra(OPEN_LIVE_DATA, false)
+        intent.removeExtra(OPEN_LIVE_DATA)
+
+        intent?.getStringExtra(GeofenceManager.EXTRA_OPEN_ROUTE)?.let { target ->
+            pendingNavigationRoute = target
         }
 
         // --------------------------------------------------------
@@ -332,76 +340,101 @@ class MainActivity : ComponentActivity() {
         // --------------------------------------------------------
 
         setContent {
-
             SmartHelmetTheme {
+                val navController = rememberNavController()
+                val navBackStackEntry by navController.currentBackStackEntryAsState()
+                val currentRoute = navBackStackEntry?.destination?.route
 
-                val navController =
-                    rememberNavController()
+                LaunchedEffect(openLiveData) {
+                    if (openLiveData) {
+                        navController.navigate(BottomNavItem.Telemetry.route) {
+                            launchSingleTop = true
+                        }
+                        openLiveData = false
+                    }
+                }
+
+                LaunchedEffect(pendingNavigationRoute) {
+                    val target = pendingNavigationRoute ?: return@LaunchedEffect
+                    navController.navigate(target) {
+                        popUpTo(navController.graph.startDestinationId) {
+                            saveState = true
+                        }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                    pendingNavigationRoute = null
+                }
 
                 Box(
-                    modifier =
-                        Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize()
                 ) {
-
                     NavHost(
-                        navController =
-                            navController,
-
-                        startDestination =
-                            BottomNavItem.Home.route,
-
-                        modifier =
-                            Modifier.fillMaxSize(),
-
-                        enterTransition = {
-                            EnterTransition.None
-                        },
-
-                        exitTransition = {
-                            ExitTransition.None
-                        }
+                        navController = navController,
+                        startDestination = BottomNavItem.Home.route,
+                        modifier = Modifier.fillMaxSize(),
+                        enterTransition = { EnterTransition.None },
+                        exitTransition = { ExitTransition.None }
                     ) {
-
                         // ------------------------------------------------
                         // HOME
                         // ------------------------------------------------
 
-                        composable(
-                            BottomNavItem.Home.route
-                        ) {
-
-                            HomeScreen(
-                                navController
-                            )
+                        composable(BottomNavItem.Home.route) {
+                            HomeScreen(navController)
                         }
 
                         // ------------------------------------------------
                         // CONTACTS
                         // ------------------------------------------------
 
-                        composable(
-                            BottomNavItem.Contacts.route
-                        ) {
-
-                            ManageContactsScreen(
-                                navController
-                            )
+                        composable(BottomNavItem.Contacts.route) {
+                            ManageContactsScreen(navController)
                         }
 
                         // ------------------------------------------------
-                        // TELEMETRY
+                        // TELEMETRY & DESTINATION NAVIGATION
                         // ------------------------------------------------
 
-                        composable(
-                            BottomNavItem.Telemetry.route
-                        ) {
+                        composable(BottomNavItem.Telemetry.route) {
+                            TelemetryScreen()
+                        }
 
-                            TelemetryScreen(
-                                navController,
-                                latitude,
-                                longitude,
-                                speed,
-                                accuracy
+                        // ------------------------------------------------
+                        // LEND BIKE (BORROWER MODE & GEOFENCE DRAWING)
+                        // ------------------------------------------------
+
+                        composable(BottomNavItem.Borrower.route) {
+                            BorrowerModeScreen(
+                                navController = navController,
+                                currentLatStr = latitude,
+                                currentLngStr = longitude
+                            )
+                        }
+
+                        composable(
+                            route = "$ROUTE_GEOFENCE_DRAWING?name={name}&speedLimit={speedLimit}",
+                            arguments = listOf(
+                                navArgument("name") {
+                                    type = NavType.StringType
+                                    defaultValue = ""
+                                },
+                                navArgument("speedLimit") {
+                                    type = NavType.IntType
+                                    defaultValue = 0
+                                }
+                            )
+                        ) { backStackEntry ->
+                            val argName = backStackEntry.arguments?.getString("name").orEmpty()
+                            val argSpeedLimit = backStackEntry.arguments?.getInt("speedLimit") ?: 0
+
+                            GeofenceDrawingScreen(
+                                navController = navController,
+                                borrowerName = argName,
+                                speedLimitKmh = argSpeedLimit,
+                                currentLatStr = latitude,
+                                currentLngStr = longitude,
+                                currentAccuracyStr = accuracy
                             )
                         }
 
@@ -409,13 +442,8 @@ class MainActivity : ComponentActivity() {
                         // HELPLINES
                         // ------------------------------------------------
 
-                        composable(
-                            BottomNavItem.Helplines.route
-                        ) {
-
-                            HelplinesScreen(
-                                navController
-                            )
+                        composable(BottomNavItem.Helplines.route) {
+                            HelplinesScreen(navController)
                         }
                     }
 
@@ -423,17 +451,14 @@ class MainActivity : ComponentActivity() {
                     // BOTTOM NAVIGATION
                     // ----------------------------------------------------
 
-                    Box(
-                        modifier =
-                            Modifier.align(
-                                Alignment.BottomCenter
+                    if (currentRoute?.startsWith(ROUTE_GEOFENCE_DRAWING) != true) {
+                        Box(
+                            modifier = Modifier.align(Alignment.BottomCenter)
+                        ) {
+                            BottomNavigationBar(
+                                navController = navController
                             )
-                    ) {
-
-                        BottomNavigationBar(
-                            navController =
-                                navController
-                        )
+                        }
                     }
                 }
             }
@@ -441,19 +466,27 @@ class MainActivity : ComponentActivity() {
     }
 
     // ============================================================
-    // RESUME
+    // NEW INTENT & RESUME
     // ============================================================
 
-    override fun onResume() {
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(OPEN_LIVE_DATA, false)) {
+            openLiveData = true
+            intent.removeExtra(OPEN_LIVE_DATA)
+        }
+        intent.getStringExtra(GeofenceManager.EXTRA_OPEN_ROUTE)?.let { target ->
+            pendingNavigationRoute = target
+        }
+    }
 
+    override fun onResume() {
         super.onResume()
 
         hideSystemBars()
 
-        if (
-            hasLocationPermission()
-        ) {
-
+        if (hasLocationPermission()) {
             startLocationUpdates()
         }
     }
@@ -465,13 +498,9 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(
         hasFocus: Boolean
     ) {
-
-        super.onWindowFocusChanged(
-            hasFocus
-        )
+        super.onWindowFocusChanged(hasFocus)
 
         if (hasFocus) {
-
             hideSystemBars()
         }
     }
@@ -485,7 +514,6 @@ class MainActivity : ComponentActivity() {
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
-
         super.onRequestPermissionsResult(
             requestCode,
             permissions,
@@ -493,21 +521,14 @@ class MainActivity : ComponentActivity() {
         )
 
         when (requestCode) {
-
             // ----------------------------------------------------
             // LOCATION
             // ----------------------------------------------------
 
             LOCATION_PERMISSION_REQUEST_CODE -> {
-
-                if (
-                    hasLocationPermission()
-                ) {
-
+                if (hasLocationPermission()) {
                     startLocationUpdates()
-
                 } else {
-
                     Toast.makeText(
                         this,
                         "Location permission is required for live ride data.",
@@ -521,21 +542,17 @@ class MainActivity : ComponentActivity() {
             // ----------------------------------------------------
 
             BLUETOOTH_PERMISSION_REQUEST_CODE -> {
-
                 if (
                     android.os.Build.VERSION.SDK_INT >=
                     android.os.Build.VERSION_CODES.S
                 ) {
-
                     val granted =
                         ActivityCompat.checkSelfPermission(
                             this,
                             Manifest.permission.BLUETOOTH_CONNECT
-                        ) ==
-                                PackageManager.PERMISSION_GRANTED
+                        ) == PackageManager.PERMISSION_GRANTED
 
                     if (granted) {
-
                         Toast.makeText(
                             this,
                             "Bluetooth permission granted. Tap 'Save & Sync' again.",
@@ -552,25 +569,18 @@ class MainActivity : ComponentActivity() {
     // ============================================================
 
     override fun onDestroy() {
-
         // --------------------------------------------------------
         // LOCATION
         // --------------------------------------------------------
 
         try {
-
-            fusedLocationClient
-                .removeLocationUpdates(
-                    locationCallback
-                )
-
+            fusedLocationClient.removeLocationUpdates(locationCallback)
         } catch (e: Exception) {
-
             e.printStackTrace()
         }
 
         // --------------------------------------------------------
-        // HELMET BLUETOOTH
+        // HELMET BLUETOOTH (RASPBERRY PI SPP)
         // --------------------------------------------------------
 
         if (!LocationService.isRideActive()) {
@@ -585,11 +595,9 @@ class MainActivity : ComponentActivity() {
     // ============================================================
 
     companion object {
+        const val OPEN_LIVE_DATA = "com.example.smarthelmet.OPEN_LIVE_DATA"
 
-        private const val LOCATION_PERMISSION_REQUEST_CODE =
-            100
-
-        private const val BLUETOOTH_PERMISSION_REQUEST_CODE =
-            101
+        private const val LOCATION_PERMISSION_REQUEST_CODE = 100
+        private const val BLUETOOTH_PERMISSION_REQUEST_CODE = 101
     }
 }

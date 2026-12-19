@@ -31,6 +31,7 @@ fun BottomNavigationBar(
         BottomNavItem.Home,
         BottomNavItem.Contacts,
         BottomNavItem.Telemetry,
+        BottomNavItem.Borrower,
         BottomNavItem.Helplines
     )
 
@@ -170,7 +171,7 @@ fun BottomNavigationBar(
 
                 Box(
                     modifier = Modifier
-                        .width(60.dp)
+                        .width(52.dp)
                         .height(28.dp)
 
                         .background(
@@ -246,6 +247,8 @@ fun BottomNavigationBar(
 
                     fontSize =
                         11.sp,
+
+                    maxLines = 1,
 
                     color =
                         if (isSelected) {
