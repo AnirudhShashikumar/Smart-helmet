@@ -74,6 +74,9 @@ class NavigationJourneyTest {
 
     @Test fun routeGuidanceSurvivesBackgroundAndKeepsRecordingThroughArrival() {
         openPreview()
+        tap("Raspberry Pi audio")
+        waitForText("Pair the SmartHelmet Raspberry Pi and start its voice receiver. During a guided ride, the Pi speaks through its connected speaker.")
+        tap("Done")
         screenshot("fixture-preview")
         click("START RIDE")
         emit(origin, 8f, 0f)

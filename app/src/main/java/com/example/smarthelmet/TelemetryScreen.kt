@@ -1,6 +1,10 @@
 package com.example.smarthelmet
 
 import android.Manifest
+import android.app.Activity
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.app.ActivityCompat
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -120,7 +124,15 @@ fun TelemetryScreen() {
     val speed by service?.maxSpeed?.collectAsState() ?: remember { mutableFloatStateOf(0f) }
     val rideStart by service?.rideStartTime?.collectAsState() ?: remember { mutableLongStateOf(0L) }
     val muted by service?.voice?.muted?.collectAsState() ?: remember { mutableStateOf(false) }
-    val voiceUnavailable by service?.voice?.unavailable?.collectAsState() ?: remember { mutableStateOf(false) }
+    val piVoiceStatus by service?.voice?.status?.collectAsState()
+        ?: remember { mutableStateOf(PiVoiceStatus.IDLE) }
+    var showPiVoiceSetup by rememberSaveable { mutableStateOf(false) }
+    var bluetoothAsked by rememberSaveable { mutableStateOf(false) }
+    var bluetoothGranted by remember { mutableStateOf(HelmetBluetoothManager.hasBluetoothConnectPermission(context)) }
+    val bluetoothPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        bluetoothAsked = true
+        bluetoothGranted = HelmetBluetoothManager.hasBluetoothConnectPermission(context)
+    }
     val saveStatus by service?.rideSave?.collectAsState() ?: remember { mutableStateOf(LocationService.RideSave.READY) }
     val saving = saveStatus == LocationService.RideSave.SAVING
     LaunchedEffect(saveStatus) {
@@ -237,7 +249,7 @@ fun TelemetryScreen() {
                 }
             }
             AnimatedVisibility(active != null && selectedRide == null) {
-                active?.let { ManeuverCard(it, muted, voiceUnavailable) }
+                active?.let { ManeuverCard(it, muted, piVoiceStatus) }
             }
             if (!permitted && selectedRide == null) {
                 Surface(shape = RoundedCornerShape(20.dp), color = NavSurface) {
@@ -272,8 +284,18 @@ fun TelemetryScreen() {
                     SpeedTimeGraph(previousRide.speedHistory, previousRide.startTime, Modifier.fillMaxWidth()) { scrubbed = it }
                 } else {
                     when (val item = state) {
-                        is NavigationState.Preview -> RoutePreview(item.plan, { service?.navigation?.choose(it) },
-                            { service?.navigation?.end(); center() })
+                        is NavigationState.Preview -> {
+                            RoutePreview(item.plan, { service?.navigation?.choose(it) },
+                                { service?.navigation?.end(); center() })
+                            TextButton(onClick = {
+                                bluetoothGranted = HelmetBluetoothManager.hasBluetoothConnectPermission(context)
+                                showPiVoiceSetup = true
+                            }) {
+                                Icon(Icons.Default.Bluetooth, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Raspberry Pi audio")
+                            }
+                        }
                         is NavigationState.WaitingForFix -> PlanStatus(item.destination, "Waiting for accurate phone GPS",
                             clear = { service?.navigation?.end(); center() })
                         is NavigationState.Planning -> PlanStatus(item.destination, "Calculating road route…",
@@ -319,6 +341,43 @@ fun TelemetryScreen() {
     }
 
     if (search) DestinationSearch(fix, { search = false }, ::select)
+
+    if (showPiVoiceSetup) {
+        val canRequest = !bluetoothGranted && Build.VERSION.SDK_INT >= 31
+        val activity = context as? Activity
+        val shouldOpenAppSettings = canRequest && bluetoothAsked && activity?.let {
+            !ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.BLUETOOTH_CONNECT)
+        } == true
+        val action = when {
+            shouldOpenAppSettings -> "App settings"
+            canRequest -> "Allow Bluetooth"
+            else -> "Bluetooth settings"
+        }
+        AlertDialog(
+            onDismissRequest = { showPiVoiceSetup = false },
+            title = { Text("Raspberry Pi audio") },
+            text = {
+                Text("Pair the SmartHelmet Raspberry Pi and start its voice receiver. During a guided ride, the Pi speaks through its connected speaker.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    when {
+                        shouldOpenAppSettings -> {
+                            showPiVoiceSetup = false
+                            context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", context.packageName, null)))
+                        }
+                        canRequest -> bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                        else -> {
+                            showPiVoiceSetup = false
+                            context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                        }
+                    }
+                }) { Text(action) }
+            },
+            dismissButton = { TextButton(onClick = { showPiVoiceSetup = false }) { Text("Done") } }
+        )
+    }
 
     if (nameRide) {
         AlertDialog(onDismissRequest = { if (!saving) { nameRide = false; stopControl++ } },
@@ -380,7 +439,7 @@ private fun NavIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, label
 }
 
 @Composable
-private fun ManeuverCard(active: NavigationState.Active, muted: Boolean, unavailable: Boolean) {
+private fun ManeuverCard(active: NavigationState.Active, muted: Boolean, voiceStatus: PiVoiceStatus) {
     val progress = active.progress
     val guiding = active.status == NavigationState.Status.GUIDING && progress != null
     val next = progress?.next
@@ -418,8 +477,8 @@ private fun ManeuverCard(active: NavigationState.Active, muted: Boolean, unavail
                     color = NavMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (active.status == NavigationState.Status.REROUTING) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (unavailable || muted) Text(if (unavailable) "Spoken guidance unavailable" else "Voice muted",
-                color = NavMuted, fontSize = 12.sp)
+            Text(if (muted) "Voice muted" else voiceStatus.label,
+                color = if (muted || voiceStatus == PiVoiceStatus.READY) NavMuted else NavWarning, fontSize = 12.sp)
         }
     }
 }

@@ -13,7 +13,8 @@ flowchart LR
     N -->|route and alternatives| O[OSRM routing]
     N --> M[RouteProgressTracker]
     M --> N
-    N --> V[AnnouncementScheduler and Android TTS]
+    N --> V[AnnouncementScheduler and Pi Bluetooth voice client]
+    V -->|prompt text| PIV[Pi voice receiver and speaker]
     N -->|StateFlow| UI
     UI --> L[MapLibre and OpenFreeMap]
     S -->|ride telemetry| H[Existing helmet Bluetooth SPP]
@@ -72,11 +73,11 @@ Idle → Waiting for GPS → Calculating → Preview → Guiding → Arrived
 
 Selecting a destination enables planning. The Start Ride button accepts a preview only with a recent accurate fix near its start. During a ride, direction depends on sequential projection onto the downloaded road geometry. A heading-aware search window limits jumps at crossings. Off-route confidence accumulates across moving fixes before recalculation. Failed requests back off from 15 to 120 seconds. Arrival requires two accurate fixes near the route end with matching along-route progress. End Navigation returns to Idle. Saving or discarding a ride ends its session. A started foreground service owns guidance during backgrounding and activity recreation. Process death ends the in-memory session.
 
-The formatter uses provider maneuvers and road names. Speech thresholds scale with movement speed and maneuver type. Each stage is announced once per maneuver. TTS takes transient ducking focus, routes to Android's active media output and releases focus on completion. English device locales are preferred, with English India, US and UK fallbacks. An available installed English voice is preferred. Bluetooth audio output requires an audio-capable headset or speaker. The helmet's SPP data transport is independent of audio. Current firmware initiates SOS locally and provides no app-facing SOS event to silence TTS.
+The formatter uses provider maneuvers and road names. Speech thresholds scale with movement speed and maneuver type. Each stage is queued once per maneuver. The app sends prompt text to the bonded Raspberry Pi over a dedicated Bluetooth profile. The Pi uses eSpeak NG and its local speaker. Setup and pairing are described in the [Pi voice receiver guide](../raspberry-pi/voice/README.md). The existing GPS and contact-sync connection stays separate. Navigation prompts expire before transmission if the link remains unavailable. The Pi interrupts speech on mute, navigation end or link loss. The existing helmet firmware initiates SOS locally.
 
 ## Data and attribution
 
-The public Photon demo receives submitted search terms. A configured Photon instance also receives an approximate coordinate rounded to two decimal places for proximity ranking. OSRM receives route endpoints, a movement bearing when available and sampled ride coordinates for road matching. OpenFreeMap receives normal map resource requests. HTTPS protects transport to each endpoint. Recent places are local, excluded from Android backup and removable from the search screen. The app includes no provider keys. Treat query strings as sensitive in gateway logs, and retain required OpenStreetMap and OpenFreeMap attribution.
+The public Photon demo receives submitted search terms. A configured Photon instance also receives an approximate coordinate rounded to two decimal places for proximity ranking. OSRM receives route endpoints, a movement bearing when available and sampled ride coordinates for road matching. OpenFreeMap receives normal map resource requests. HTTPS protects transport to each endpoint. The paired Pi receives the spoken instruction text over its authenticated Bluetooth link. Recent places are local, excluded from Android backup and removable from the search screen. The app includes no provider keys. Treat query strings as sensitive in gateway logs, and retain required OpenStreetMap and OpenFreeMap attribution.
 
 The downloaded route supports local guidance during network loss. New search and rerouting require a connection. Offline map downloads, dynamic traffic, lane-level guidance and process-death recovery are outside this implementation.
 
@@ -130,7 +131,7 @@ Observed results cover a single API 37 phone configuration. Local route progress
 
 - Validate real addresses, entrances, hospitals, landmarks and PIN codes in intended service areas.
 - Verify location reacquisition, parallel roads, overpasses, tunnels, U-turns, roundabouts and close maneuvers.
-- Check speaker and Bluetooth audio, focus ducking, calls, mute, locked-screen speech and notification access.
+- Check the Pi speaker, Bluetooth reconnection, mute, locked-screen speech and notification access.
 - Confirm ride distance and speed logging, saving and playback with and without a destination.
 - Validate SPP speed and location telemetry and the helmet's existing SOS workflow in a controlled hardware setup.
 - Load-test the deployment, audit provider terms, measure first-fix, search and route latency, and profile battery and map frame time on target phones.

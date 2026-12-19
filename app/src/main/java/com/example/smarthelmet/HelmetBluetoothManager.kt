@@ -31,7 +31,7 @@ import java.util.UUID
 object HelmetBluetoothManager {
 
     private const val TAG = "HelmetBluetooth"
-    private const val DEVICE_NAME = "SmartHelmet"
+    internal const val DEVICE_NAME = "SmartHelmet"
 
     private val SPP_UUID: UUID =
         UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")

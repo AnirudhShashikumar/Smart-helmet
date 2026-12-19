@@ -1,0 +1,13 @@
+[Unit]
+Description=SHELMET Raspberry Pi spoken navigation
+After=pipewire.service wireplumber.service
+
+[Service]
+EnvironmentFile=%h/.config/shelmet/voice.env
+ExecStart=%h/.local/bin/shelmet-pi-voice -phone=${SHELMET_PHONE_BT_ADDR} -voice=${SHELMET_VOICE} -channel=${SHELMET_VOICE_CHANNEL}
+Restart=always
+RestartSec=4
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

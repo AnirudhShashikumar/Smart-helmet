@@ -372,7 +372,12 @@ class LocationService : Service() {
             }
         }
         mainScope.launch {
-            navigation.state.collect(::publishGuidanceNotification)
+            navigation.state.collect { state ->
+                if (voiceLifecycle.isInitialized() && state !is NavigationState.Active &&
+                    state !is NavigationState.Arrived
+                ) voice.endSession()
+                publishGuidanceNotification(state)
+            }
         }
         mainScope.launch {
             navigation.state.collect { state ->
