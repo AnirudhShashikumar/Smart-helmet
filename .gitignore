@@ -31,3 +31,13 @@ out/
 .DS_Store
 Thumbs.db
 *.log
+
+# Python / SHELMET P3 Vision
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+Ultralytics/
+best.pt
+
